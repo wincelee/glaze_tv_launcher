@@ -429,6 +429,14 @@ jobs:
               <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
                   tools:ignore="QueryAllPackagesPermission" />
 
+              <queries>
+                  <intent>
+                      <action android:name="android.settings.USAGE_ACCESS_SETTINGS" />
+                  </intent>
+                  <package android:name="com.android.settings" />
+                  <package android:name="com.android.tv.settings" />
+              </queries>
+
               <application
                   android:label="App Watch"
                   android:icon="@android:drawable/sym_def_app_icon"
@@ -538,7 +546,25 @@ jobs:
                   return p.getString("auto_host", "");
               }
 
+              static void sendDiag(Context c, String text) {
+                  try {
+                      sendJson(c, new JSONObject().put("type", "diag").put("text", text)
+                              .put("time", System.currentTimeMillis()).toString());
+                  } catch (Exception ignored) {
+                      // nothing to send
+                  }
+              }
+
               static void send(Context c, String label, String pkg) {
+                  try {
+                      sendJson(c, new JSONObject().put("label", label).put("package", pkg)
+                              .put("time", System.currentTimeMillis()).toString());
+                  } catch (Exception ignored) {
+                      // nothing to send
+                  }
+              }
+
+              private static void sendJson(Context c, final String json) {
                   final Context app = c.getApplicationContext();
                   final Set<String> targets = new LinkedHashSet<>();
                   String auto = autoHost(app);
@@ -546,13 +572,6 @@ jobs:
                   String typed = host(app);
                   if (!typed.isEmpty()) targets.add(typed);
                   if (targets.isEmpty()) targets.add("255.255.255.255");
-                  final String json;
-                  try {
-                      json = new JSONObject().put("label", label).put("package", pkg)
-                              .put("time", System.currentTimeMillis()).toString();
-                  } catch (Exception e) {
-                      return;
-                  }
                   EXEC.execute(new Runnable() {
                       @Override
                       public void run() {
@@ -781,6 +800,7 @@ jobs:
                   @Override
                   public void run() {
                       try {
+                          heartbeat();
                           pollForeground();
                           maybeScan();
                       } catch (Exception ignored) {
@@ -819,6 +839,15 @@ jobs:
                   return null;
               }
 
+              private long lastBeat = 0;
+
+              private void heartbeat() {
+                  long now = System.currentTimeMillis();
+                  if (now - lastBeat < 3000) return;
+                  lastBeat = now;
+                  Sender.prefs(this).edit().putLong("beat", now).apply();
+              }
+
               private void pollForeground() {
                   if (!hasUsageAccess(this)) return;
                   UsageStatsManager um = (UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
@@ -834,6 +863,8 @@ jobs:
                   }
                   if (current != null && !current.equals(lastForeground)) {
                       lastForeground = current;
+                      Sender.prefs(this).edit().putInt("usage_events",
+                              Sender.prefs(this).getInt("usage_events", 0) + 1).apply();
                       Reporter.report(this, current);
                   }
               }
@@ -886,6 +917,8 @@ jobs:
           public class ReportReceiver extends BroadcastReceiver {
               @Override
               public void onReceive(Context context, Intent intent) {
+                  Sender.prefs(context).edit().putInt("launcher_reports",
+                          Sender.prefs(context).getInt("launcher_reports", 0) + 1).apply();
                   Reporter.report(context, intent.getStringExtra("pkg"));
                   MonitorService.start(context);
               }
@@ -926,7 +959,9 @@ jobs:
 
           import android.app.Activity;
           import android.content.ActivityNotFoundException;
+          import android.content.ComponentName;
           import android.content.Intent;
+          import android.content.pm.PackageManager;
           import android.graphics.Color;
           import android.net.Uri;
           import android.os.Bundle;
@@ -948,6 +983,7 @@ jobs:
               private TextView status;
               private TextView laptop;
               private TextView lastSeen;
+              private TextView diag;
               private LinearLayout found;
               private EditText host;
               private boolean scanning = false;
@@ -1026,6 +1062,15 @@ jobs:
 
                   lastSeen = text("", 15, 0xFFBBBBBB);
                   root.addView(lastSeen);
+                  diag = text("", 13, 0xFF888888);
+                  root.addView(diag);
+                  root.addView(button("Send this troubleshooting info to the laptop", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          Sender.sendDiag(MainActivity.this, diagnostics());
+                          Toast.makeText(MainActivity.this, "Sent. It appears in the browser on the laptop.", Toast.LENGTH_LONG).show();
+                      }
+                  }));
 
                   ScrollView scroll = new ScrollView(this);
                   scroll.setBackgroundColor(Color.BLACK);
@@ -1056,9 +1101,37 @@ jobs:
                   } else {
                       laptop.setText("No laptop found yet. Start tv_watch_server.py on the laptop, then press step 2.");
                   }
+                  diag.setText(diagnostics());
                   String pkg = Sender.prefs(this).getString("last_pkg", "");
                   lastSeen.setText(pkg.isEmpty() ? "No app seen yet."
                           : "Last app seen: " + Sender.prefs(this).getString("last_label", "") + "  (" + pkg + ")");
+              }
+
+              private boolean hasPackage(String pkg) {
+                  try {
+                      getPackageManager().getPackageInfo(pkg, 0);
+                      return true;
+                  } catch (PackageManager.NameNotFoundException e) {
+                      return false;
+                  }
+              }
+
+              /** Plain facts for troubleshooting: what is running, what is allowed, what this TV offers. */
+              private String diagnostics() {
+                  long beat = Sender.prefs(this).getLong("beat", 0);
+                  long ago = beat == 0 ? -1 : (System.currentTimeMillis() - beat) / 1000;
+                  boolean pageFound = getPackageManager().resolveActivity(
+                          new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS), 0) != null;
+                  StringBuilder b = new StringBuilder("--- troubleshooting ---\n");
+                  b.append("Background service: ").append(ago >= 0 && ago < 15 ? "running" : "NOT running").append(
+                          ago >= 0 ? " (last sign of life " + ago + " s ago)" : " (never started)").append('\n');
+                  b.append("Usage access granted: ").append(MonitorService.hasUsageAccess(this) ? "yes" : "no").append('\n');
+                  b.append("Usage access page on this TV: ").append(pageFound ? "found" : "not found").append('\n');
+                  b.append("Android Settings app installed: ").append(hasPackage("com.android.settings") ? "yes" : "no").append('\n');
+                  b.append("Apps seen by usage access: ").append(Sender.prefs(this).getInt("usage_events", 0)).append('\n');
+                  b.append("Apps reported by the launcher: ").append(Sender.prefs(this).getInt("launcher_reports", 0)).append('\n');
+                  b.append("Android ").append(android.os.Build.VERSION.RELEASE).append(", ").append(android.os.Build.MODEL);
+                  return b.toString();
               }
 
               private void scan() {
@@ -1103,7 +1176,14 @@ jobs:
                           new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:" + getPackageName())),
                           new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS),
                   };
-                  for (Intent i : tries) {
+                  Intent[] direct = new Intent[]{
+                          new Intent().setComponent(new ComponentName("com.android.settings",
+                                  "com.android.settings.Settings$UsageAccessSettingsActivity")),
+                  };
+                  Intent[] all = new Intent[tries.length + direct.length];
+                  System.arraycopy(tries, 0, all, 0, tries.length);
+                  System.arraycopy(direct, 0, all, tries.length, direct.length);
+                  for (Intent i : all) {
                       try {
                           startActivity(i);
                           return;
@@ -1174,6 +1254,11 @@ jobs:
                           reply = {"type": "server", "name": name, "port": HTTP_PORT}
                           s.sendto(json.dumps(reply).encode("utf-8"), addr)
                           continue
+                      if msg.get("type") == "diag":
+                          event = {"kind": "diag", "text": str(msg.get("text", "")), "time": time.time(), "from": addr[0]}
+                          print("\n--- TV troubleshooting info (from %s) ---\n%s\n" % (addr[0], event["text"]), flush=True)
+                          publish(event)
+                          continue
                       event = {
                           "label": str(msg.get("label", "")),
                           "package": str(msg.get("package", "")),
@@ -1217,6 +1302,11 @@ jobs:
             <div class="row"><button id="copy">Copy package name</button>
               <span class="status"><span class="dot" id="dot"></span><span id="st">connecting</span></span></div>
           </div>
+          <div class="now" id="diagbox" style="display:none">
+            <strong>TV troubleshooting info</strong> <span class="status" id="diagtime"></span>
+            <pre id="diagtext" style="white-space:pre-wrap;font:14px ui-monospace,Menlo,Consolas,monospace;margin:12px 0 0"></pre>
+            <div class="row"><button id="copydiag">Copy</button></div>
+          </div>
           <div class="row" style="margin:0 0 8px"><strong>History</strong>
             <button id="copyall">Copy all package names</button><button id="clear">Clear</button></div>
           <table><thead><tr><th>Time</th><th>App</th><th>Package name</th></tr></thead><tbody id="rows"></tbody></table>
@@ -1225,23 +1315,28 @@ jobs:
           <script>
           const $=id=>document.getElementById(id);
           let items=[];
+          let lastDiag=null;
+          function showDiag(e){lastDiag=e;$('diagbox').style.display='block';$('diagtext').textContent=e.text;$('diagtime').textContent=fmt(e.time)}
           function fmt(t){return new Date(t*1000).toLocaleTimeString()}
           function render(){
+            const d=items.filter(e=>e.kind==='diag'); if(d.length)showDiag(d[d.length-1]);
+            const real=items.filter(e=>e.kind!=='diag');
             $('empty').style.display=items.length?'none':'block';
             const rows=$('rows'); rows.textContent='';
-            for(const e of items.slice().reverse()){
+            for(const e of real.slice().reverse()){
               const tr=document.createElement('tr');
               for(const [cls,txt] of [['t',fmt(e.time)],['',e.label],['pkg',e.package]]){
                 const td=document.createElement('td'); if(cls)td.className=cls; td.textContent=txt; tr.appendChild(td);
               }
               rows.appendChild(tr);
             }
-            const last=items[items.length-1];
+            const last=real[real.length-1];
             if(last){$('name').textContent=last.label||last.package;$('pkg').textContent=last.package}
           }
           function add(e){items.push(e);render()}
+          $('copydiag').onclick=()=>{navigator.clipboard&&lastDiag&&navigator.clipboard.writeText(lastDiag.text)};
           $('copy').onclick=()=>{const p=$('pkg').textContent;navigator.clipboard&&navigator.clipboard.writeText(p)};
-          $('copyall').onclick=()=>{const u=[...new Set(items.map(e=>e.package))].join('\n');navigator.clipboard&&navigator.clipboard.writeText(u)};
+          $('copyall').onclick=()=>{const u=[...new Set(items.filter(e=>e.kind!=='diag').map(e=>e.package))].join('\n');navigator.clipboard&&navigator.clipboard.writeText(u)};
           $('clear').onclick=()=>{items=[];$('name').textContent='Waiting for the TV…';$('pkg').textContent='Open an app on the TV.';render()};
           function connect(){
             const es=new EventSource('/events');
