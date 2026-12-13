@@ -78,7 +78,8 @@ jobs:
           m = man.read_text()
           anchor = '<package android:name="com.amazon.tv.launcher" />'
           assert anchor in m, "manifest anchor not found"
-          m = m.replace(anchor, anchor + '\n        <package android:name="com.cvte.tv.globalui" />', 1)
+          m = m.replace(anchor, anchor + '\n        <package android:name="com.cvte.tv.globalui" />'
+                                       '\n        <package android:name="com.glaze.appwatch" />', 1)
           man.write_text(m)
 
           # ---- MainActivity: an HDMI row that cannot open falls back to the source panel -----------------
@@ -95,6 +96,20 @@ jobs:
                       }
           """ + old, 1)
           java.write_text(j)
+          # ---- AppAdapter: tell App Watch which app was opened from the launcher (needs no permission) -----
+          adapter = main / "java/com/gathin/tvhome/AppAdapter.java"
+          a = adapter.read_text()
+          old = "            ctx.startActivity(i);\n            if (cinematic) LastOpened.record(ctx, e.pkg);"
+          assert a.count(old) == 1, "AppAdapter launch block not found"
+          a = a.replace(old, old + """
+            try {
+                ctx.sendBroadcast(new Intent("com.glaze.appwatch.REPORT")
+                        .setComponent(new android.content.ComponentName("com.glaze.appwatch", "com.glaze.appwatch.ReportReceiver"))
+                        .putExtra("pkg", e.pkg));
+            } catch (Exception ignored) {
+                // App Watch is not installed
+            }""", 1)
+          adapter.write_text(a)
           print("launcher patched")
           PY
 
@@ -369,7 +384,8 @@ jobs:
               defaultConfig {
                   applicationId 'com.glaze.appwatch'
                   minSdk 26
-                  targetSdk 34
+                  // 30 keeps the background service simple on Android 11 TVs.
+                  targetSdk 30
                   versionCode 1
                   versionName '1.0'
               }
@@ -404,6 +420,11 @@ jobs:
 
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <!-- Lets the app see which app is in front once you turn it on in Usage access. -->
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+                  tools:ignore="ProtectedPermissions" />
               <!-- Lets the app turn a package name into the app's display name on Android 11+. -->
               <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
                   tools:ignore="QueryAllPackagesPermission" />
@@ -423,6 +444,27 @@ jobs:
                           <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <service
+                      android:name=".MonitorService"
+                      android:exported="false" />
+
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+
+                  <!-- The CleanYourTV launcher sends "I opened this app" here. -->
+                  <receiver
+                      android:name=".ReportReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="com.glaze.appwatch.REPORT" />
+                      </intent-filter>
+                  </receiver>
 
                   <service
                       android:name=".WatchService"
@@ -460,8 +502,6 @@ jobs:
 
           import android.content.Context;
           import android.content.SharedPreferences;
-          import android.net.DhcpInfo;
-          import android.net.wifi.WifiManager;
 
           import org.json.JSONObject;
 
@@ -473,10 +513,11 @@ jobs:
           import java.util.concurrent.ExecutorService;
           import java.util.concurrent.Executors;
 
-          /** Sends "app opened" messages to the laptop as UDP packets (no setup needed: they are broadcast on the LAN). */
+          /** Sends "app opened" messages to the laptop as UDP packets. */
           final class Sender {
               static final int PORT = 47474;
               static final String PREFS = "appwatch";
+              private static final long AUTO_MAX_AGE_MS = 5 * 60 * 1000;
               private static final ExecutorService EXEC = Executors.newSingleThreadExecutor();
 
               private Sender() {}
@@ -485,14 +526,26 @@ jobs:
                   return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
               }
 
-              /** Laptop address typed in the app; empty means "broadcast to the whole local network". */
+              /** Laptop address typed by hand: the backup. */
               static String host(Context c) {
-                  return prefs(c).getString("host", "");
+                  return prefs(c).getString("host", "").trim();
+              }
+
+              /** Laptop found automatically on the network, if one answered recently. */
+              static String autoHost(Context c) {
+                  SharedPreferences p = prefs(c);
+                  if (System.currentTimeMillis() - p.getLong("auto_time", 0) > AUTO_MAX_AGE_MS) return "";
+                  return p.getString("auto_host", "");
               }
 
               static void send(Context c, String label, String pkg) {
                   final Context app = c.getApplicationContext();
-                  final String host = host(app).trim();
+                  final Set<String> targets = new LinkedHashSet<>();
+                  String auto = autoHost(app);
+                  if (!auto.isEmpty()) targets.add(auto);
+                  String typed = host(app);
+                  if (!typed.isEmpty()) targets.add(typed);
+                  if (targets.isEmpty()) targets.add("255.255.255.255");
                   final String json;
                   try {
                       json = new JSONObject().put("label", label).put("package", pkg)
@@ -503,14 +556,6 @@ jobs:
                   EXEC.execute(new Runnable() {
                       @Override
                       public void run() {
-                          Set<String> targets = new LinkedHashSet<>();
-                          if (!host.isEmpty()) {
-                              targets.add(host);
-                          } else {
-                              targets.add("255.255.255.255");
-                              String subnet = subnetBroadcast(app);
-                              if (subnet != null) targets.add(subnet);
-                          }
                           byte[] data = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
                           try (DatagramSocket s = new DatagramSocket()) {
                               s.setBroadcast(true);
@@ -527,20 +572,322 @@ jobs:
                       }
                   });
               }
+          }
+          EOF_FILE
+          cat > watcher/app/src/main/java/com/glaze/appwatch/Reporter.java <<'EOF_FILE'
+          package com.glaze.appwatch;
 
-              /** x.y.z.255 style address for Wi-Fi, since some routers drop 255.255.255.255. Null on Ethernet. */
-              @SuppressWarnings("deprecation")
-              private static String subnetBroadcast(Context c) {
+          import android.content.Context;
+          import android.content.pm.PackageManager;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.widget.Toast;
+
+          /** Single place that turns "this package came to the front" into a toast and a message to the laptop. */
+          final class Reporter {
+              private static final Handler MAIN = new Handler(Looper.getMainLooper());
+              private static String lastPkg = "";
+              private static long lastTime = 0;
+
+              private Reporter() {}
+
+              static synchronized void report(Context c, String pkg) {
+                  final Context app = c.getApplicationContext();
+                  if (pkg == null || pkg.isEmpty() || pkg.equals(app.getPackageName()) || pkg.equals("com.android.systemui")) return;
+                  long now = System.currentTimeMillis();
+                  // Two detection methods can see the same app switch; count that once.
+                  if (pkg.equals(lastPkg) && now - lastTime < 3000) return;
+                  lastPkg = pkg;
+                  lastTime = now;
+
+                  String label = pkg;
                   try {
-                      WifiManager wm = (WifiManager) c.getSystemService(Context.WIFI_SERVICE);
-                      if (wm == null) return null;
-                      DhcpInfo d = wm.getDhcpInfo();
-                      if (d == null || d.ipAddress == 0 || d.netmask == 0) return null;
-                      int bcast = (d.ipAddress & d.netmask) | ~d.netmask;
-                      return (bcast & 0xFF) + "." + ((bcast >> 8) & 0xFF) + "." + ((bcast >> 16) & 0xFF) + "." + ((bcast >> 24) & 0xFF);
-                  } catch (Exception e) {
-                      return null;
+                      PackageManager pm = app.getPackageManager();
+                      label = String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+                  } catch (Exception ignored) {
+                      // keep the package name as the label
                   }
+                  final String shownLabel = label;
+                  final String shownPkg = pkg;
+                  MAIN.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          Toast.makeText(app, shownLabel + "\n" + shownPkg, Toast.LENGTH_LONG).show();
+                      }
+                  });
+                  Sender.prefs(app).edit().putString("last_label", label).putString("last_pkg", pkg).apply();
+                  Sender.send(app, label, pkg);
+              }
+          }
+          EOF_FILE
+          cat > watcher/app/src/main/java/com/glaze/appwatch/Discovery.java <<'EOF_FILE'
+          package com.glaze.appwatch;
+
+          import org.json.JSONObject;
+
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.Inet4Address;
+          import java.net.InetAddress;
+          import java.net.InterfaceAddress;
+          import java.net.NetworkInterface;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.Enumeration;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          /** Finds laptops running tv_watch_server.py on the local network. Blocking: call from a background thread. */
+          final class Discovery {
+              static final class Server {
+                  final String name;
+                  final String ip;
+
+                  Server(String name, String ip) {
+                      this.name = name;
+                      this.ip = ip;
+                  }
+              }
+
+              private Discovery() {}
+
+              static List<Server> scan() {
+                  Map<String, Server> found = new LinkedHashMap<>();
+                  try (DatagramSocket s = new DatagramSocket()) {
+                      s.setBroadcast(true);
+                      s.setSoTimeout(250);
+                      byte[] ask = "{\"type\":\"discover\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+                      List<InetAddress> targets = new ArrayList<>();
+                      List<String> own = new ArrayList<>();
+                      try {
+                          targets.add(InetAddress.getByName("255.255.255.255"));
+                          Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+                          for (NetworkInterface ni : Collections.list(nis)) {
+                              if (!ni.isUp() || ni.isLoopback()) continue;
+                              for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                                  InetAddress a = ia.getAddress();
+                                  if (!(a instanceof Inet4Address)) continue;
+                                  own.add(a.getHostAddress());
+                                  if (ia.getBroadcast() != null) targets.add(ia.getBroadcast());
+                                  // Some routers drop broadcasts, and Docker hides them: also ask every address in the /24.
+                                  byte[] b = a.getAddress();
+                                  for (int host = 1; host <= 254; host++) {
+                                      byte[] t = new byte[]{b[0], b[1], b[2], (byte) host};
+                                      targets.add(InetAddress.getByAddress(t));
+                                  }
+                              }
+                          }
+                      } catch (Exception ignored) {
+                          // use whatever targets were collected
+                      }
+
+                      for (InetAddress t : targets) {
+                          if (own.contains(t.getHostAddress())) continue;
+                          try {
+                              s.send(new DatagramPacket(ask, ask.length, t, Sender.PORT));
+                          } catch (Exception ignored) {
+                              // unreachable target, keep going
+                          }
+                      }
+
+                      long deadline = System.currentTimeMillis() + 2500;
+                      byte[] buf = new byte[2048];
+                      while (System.currentTimeMillis() < deadline) {
+                          try {
+                              DatagramPacket p = new DatagramPacket(buf, buf.length);
+                              s.receive(p);
+                              JSONObject j = new JSONObject(new String(p.getData(), 0, p.getLength(),
+                                      java.nio.charset.StandardCharsets.UTF_8));
+                              if (!"server".equals(j.optString("type"))) continue;
+                              String ip = p.getAddress().getHostAddress();
+                              if (!found.containsKey(ip)) found.put(ip, new Server(j.optString("name", ip), ip));
+                          } catch (java.net.SocketTimeoutException e) {
+                              // keep waiting until the deadline
+                          } catch (Exception ignored) {
+                              // a stray packet that is not ours
+                          }
+                      }
+                  } catch (Exception ignored) {
+                      // no network
+                  }
+                  return new ArrayList<>(found.values());
+              }
+
+              /** Remember the first laptop found as the one to send to. */
+              static void remember(android.content.Context c, List<Server> list) {
+                  if (list.isEmpty()) return;
+                  Server first = list.get(0);
+                  String current = Sender.prefs(c).getString("auto_host", "");
+                  for (Server s : list) {
+                      if (s.ip.equals(current)) {
+                          first = s;
+                          break;
+                      }
+                  }
+                  Sender.prefs(c).edit().putString("auto_host", first.ip).putString("auto_name", first.name)
+                          .putLong("auto_time", System.currentTimeMillis()).apply();
+              }
+          }
+          EOF_FILE
+          cat > watcher/app/src/main/java/com/glaze/appwatch/MonitorService.java <<'EOF_FILE'
+          package com.glaze.appwatch;
+
+          import android.app.AppOpsManager;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.app.usage.UsageEvents;
+          import android.app.usage.UsageStatsManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.Process;
+
+          import java.util.List;
+
+          /** Keeps running in the background: notices which app is in front (needs Usage access) and keeps the laptop found. */
+          public class MonitorService extends Service {
+              private static final String CHANNEL = "appwatch";
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private String lastForeground = "";
+              private long lastQueryEnd = 0;
+              private long lastScan = 0;
+              private volatile boolean scanning = false;
+
+              static boolean hasUsageAccess(Context c) {
+                  try {
+                      AppOpsManager ops = (AppOpsManager) c.getSystemService(Context.APP_OPS_SERVICE);
+                      int mode = ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), c.getPackageName());
+                      return mode == AppOpsManager.MODE_ALLOWED;
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+
+              static void start(Context c) {
+                  try {
+                      c.startForegroundService(new Intent(c, MonitorService.class));
+                  } catch (Exception ignored) {
+                      // not allowed to start from here right now
+                  }
+              }
+
+              private final Runnable tick = new Runnable() {
+                  @Override
+                  public void run() {
+                      try {
+                          pollForeground();
+                          maybeScan();
+                      } catch (Exception ignored) {
+                          // never let the loop die
+                      }
+                      handler.postDelayed(this, 1000);
+                  }
+              };
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                  nm.createNotificationChannel(new NotificationChannel(CHANNEL, "App Watch", NotificationManager.IMPORTANCE_MIN));
+                  Notification n = new Notification.Builder(this, CHANNEL)
+                          .setContentTitle("App Watch is running")
+                          .setSmallIcon(android.R.drawable.ic_dialog_info)
+                          .build();
+                  startForeground(1, n);
+                  handler.post(tick);
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  return START_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  handler.removeCallbacks(tick);
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              private void pollForeground() {
+                  if (!hasUsageAccess(this)) return;
+                  UsageStatsManager um = (UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
+                  long now = System.currentTimeMillis();
+                  long begin = lastQueryEnd == 0 ? now - 10000 : lastQueryEnd - 2000;
+                  lastQueryEnd = now;
+                  UsageEvents events = um.queryEvents(begin, now);
+                  UsageEvents.Event e = new UsageEvents.Event();
+                  String current = null;
+                  while (events.hasNextEvent()) {
+                      events.getNextEvent(e);
+                      if (e.getEventType() == UsageEvents.Event.ACTIVITY_RESUMED) current = e.getPackageName();
+                  }
+                  if (current != null && !current.equals(lastForeground)) {
+                      lastForeground = current;
+                      Reporter.report(this, current);
+                  }
+              }
+
+              private void maybeScan() {
+                  long now = System.currentTimeMillis();
+                  boolean haveAuto = !Sender.autoHost(this).isEmpty();
+                  long every = haveAuto ? 60000 : 10000;
+                  if (scanning || now - lastScan < every) return;
+                  lastScan = now;
+                  scanning = true;
+                  final Context app = getApplicationContext();
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              List<Discovery.Server> list = Discovery.scan();
+                              Discovery.remember(app, list);
+                          } finally {
+                              scanning = false;
+                          }
+                      }
+                  }).start();
+              }
+          }
+          EOF_FILE
+          cat > watcher/app/src/main/java/com/glaze/appwatch/BootReceiver.java <<'EOF_FILE'
+          package com.glaze.appwatch;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          /** Starts the background service when the TV starts. */
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  MonitorService.start(context);
+              }
+          }
+          EOF_FILE
+          cat > watcher/app/src/main/java/com/glaze/appwatch/ReportReceiver.java <<'EOF_FILE'
+          package com.glaze.appwatch;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          /** The CleanYourTV launcher tells us here when you open an app from it. Works without any special permission. */
+          public class ReportReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  Reporter.report(context, intent.getStringExtra("pkg"));
+                  MonitorService.start(context);
               }
           }
           EOF_FILE
@@ -548,11 +895,9 @@ jobs:
           package com.glaze.appwatch;
 
           import android.accessibilityservice.AccessibilityService;
-          import android.content.pm.PackageManager;
           import android.view.accessibility.AccessibilityEvent;
-          import android.widget.Toast;
 
-          /** Runs in the background once enabled in Accessibility settings. Reports each app that comes to the front. */
+          /** Optional extra: only used if this TV lets you turn it on in Accessibility settings. */
           public class WatchService extends AccessibilityService {
               private String last = "";
 
@@ -562,27 +907,13 @@ jobs:
                   CharSequence p = event.getPackageName();
                   if (p == null) return;
                   String pkg = p.toString();
-
-                  // Popups, volume bars and our own screens are not "the app you opened".
-                  if (pkg.equals(getPackageName()) || pkg.equals("com.android.systemui")) return;
                   CharSequence cn = event.getClassName();
                   String cls = cn == null ? "" : cn.toString();
+                  // Popups and volume bars are not "the app you opened".
                   if (cls.startsWith("android.widget.") || cls.startsWith("android.view.")) return;
-
                   if (pkg.equals(last)) return;
                   last = pkg;
-
-                  String label = pkg;
-                  try {
-                      PackageManager pm = getPackageManager();
-                      label = String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
-                  } catch (Exception ignored) {
-                      // keep the package name as the label
-                  }
-
-                  Toast.makeText(this, label + "\n" + pkg, Toast.LENGTH_LONG).show();
-                  Sender.prefs(this).edit().putString("last_label", label).putString("last_pkg", pkg).apply();
-                  Sender.send(this, label, pkg);
+                  Reporter.report(this, pkg);
               }
 
               @Override
@@ -595,9 +926,9 @@ jobs:
 
           import android.app.Activity;
           import android.content.ActivityNotFoundException;
-          import android.content.ComponentName;
           import android.content.Intent;
           import android.graphics.Color;
+          import android.net.Uri;
           import android.os.Bundle;
           import android.provider.Settings;
           import android.text.InputType;
@@ -610,11 +941,16 @@ jobs:
           import android.widget.TextView;
           import android.widget.Toast;
 
-          /** Status and setup screen for the app watcher. The watching itself is done by WatchService. */
+          import java.util.List;
+
+          /** Setup and status screen. The watching itself runs in MonitorService, so this app can be closed. */
           public class MainActivity extends Activity {
               private TextView status;
+              private TextView laptop;
               private TextView lastSeen;
+              private LinearLayout found;
               private EditText host;
+              private boolean scanning = false;
 
               private TextView text(String s, int sp, int color) {
                   TextView t = new TextView(this);
@@ -625,6 +961,14 @@ jobs:
                   return t;
               }
 
+              private Button button(String label, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setAllCaps(false);
+                  b.setText(label);
+                  b.setOnClickListener(l);
+                  return b;
+              }
+
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
@@ -633,21 +977,29 @@ jobs:
                   root.setPadding(96, 48, 96, 48);
 
                   root.addView(text("App Watch", 28, Color.WHITE));
-                  status = text("", 18, Color.WHITE);
+                  status = text("", 17, Color.WHITE);
                   root.addView(status);
 
-                  Button access = new Button(this);
-                  access.setAllCaps(false);
-                  access.setText("1. Open Accessibility settings (turn on \"App Watch\")");
-                  access.setOnClickListener(new View.OnClickListener() {
+                  root.addView(button("1. Allow usage access (turn on \"App Watch\")", new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
-                          openAccessibility();
+                          openUsageAccess();
                       }
-                  });
-                  root.addView(access);
+                  }));
 
-                  root.addView(text("2. Laptop address (leave empty to find the laptop automatically)", 16, 0xFFBBBBBB));
+                  laptop = text("", 17, Color.WHITE);
+                  root.addView(laptop);
+                  root.addView(button("2. Find laptops on this network", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          scan();
+                      }
+                  }));
+                  found = new LinearLayout(this);
+                  found.setOrientation(LinearLayout.VERTICAL);
+                  root.addView(found);
+
+                  root.addView(text("Backup: type the laptop's address only if it is not found automatically", 15, 0xFFBBBBBB));
                   host = new EditText(this);
                   host.setSingleLine(true);
                   host.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
@@ -656,33 +1008,23 @@ jobs:
                   host.setHintTextColor(0xFF777777);
                   host.setText(Sender.host(this));
                   root.addView(host);
-
-                  Button save = new Button(this);
-                  save.setAllCaps(false);
-                  save.setText("Save address");
-                  save.setOnClickListener(new View.OnClickListener() {
+                  root.addView(button("Save address", new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
                           Sender.prefs(MainActivity.this).edit().putString("host", host.getText().toString().trim()).apply();
                           Toast.makeText(MainActivity.this, "Saved", Toast.LENGTH_SHORT).show();
                       }
-                  });
-                  root.addView(save);
+                  }));
 
-                  Button test = new Button(this);
-                  test.setAllCaps(false);
-                  test.setText("3. Send a test message to the laptop");
-                  test.setOnClickListener(new View.OnClickListener() {
+                  root.addView(button("3. Send a test message to the laptop", new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
-                          Sender.prefs(MainActivity.this).edit().putString("host", host.getText().toString().trim()).apply();
                           Sender.send(MainActivity.this, "App Watch test", getPackageName());
                           Toast.makeText(MainActivity.this, "Sent. Check the browser on the laptop.", Toast.LENGTH_LONG).show();
                       }
-                  });
-                  root.addView(test);
+                  }));
 
-                  lastSeen = text("", 16, 0xFFBBBBBB);
+                  lastSeen = text("", 15, 0xFFBBBBBB);
                   root.addView(lastSeen);
 
                   ScrollView scroll = new ScrollView(this);
@@ -696,31 +1038,81 @@ jobs:
               @Override
               protected void onResume() {
                   super.onResume();
-                  status.setText(isEnabled()
-                          ? "Status: RUNNING. Open any app and a message with its package name will pop up."
-                          : "Status: OFF. Do step 1 first.");
+                  MonitorService.start(this);
+                  refresh();
+                  scan();
+              }
+
+              private void refresh() {
+                  boolean usage = MonitorService.hasUsageAccess(this);
+                  status.setText(usage
+                          ? "Watching every app you open (usage access is on)."
+                          : "Usage access is OFF: apps are only reported when opened from the CleanYourTV launcher. Do step 1 for all apps.");
+                  String ip = Sender.autoHost(this);
+                  if (!ip.isEmpty()) {
+                      laptop.setText("Connected to laptop: " + Sender.prefs(this).getString("auto_name", ip) + "  (" + ip + ")");
+                  } else if (!Sender.host(this).isEmpty()) {
+                      laptop.setText("No laptop found automatically. Using the typed address " + Sender.host(this));
+                  } else {
+                      laptop.setText("No laptop found yet. Start tv_watch_server.py on the laptop, then press step 2.");
+                  }
                   String pkg = Sender.prefs(this).getString("last_pkg", "");
                   lastSeen.setText(pkg.isEmpty() ? "No app seen yet."
                           : "Last app seen: " + Sender.prefs(this).getString("last_label", "") + "  (" + pkg + ")");
               }
 
-              private boolean isEnabled() {
-                  String enabled = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-                  if (enabled == null) return false;
-                  String me = new ComponentName(this, WatchService.class).flattenToString();
-                  String meShort = new ComponentName(this, WatchService.class).flattenToShortString();
-                  for (String s : enabled.split(":")) {
-                      if (s.equalsIgnoreCase(me) || s.equalsIgnoreCase(meShort)) return true;
-                  }
-                  return false;
+              private void scan() {
+                  if (scanning) return;
+                  scanning = true;
+                  found.removeAllViews();
+                  found.addView(text("Searching the network...", 15, 0xFFBBBBBB));
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          final List<Discovery.Server> list = Discovery.scan();
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  scanning = false;
+                                  Discovery.remember(MainActivity.this, list);
+                                  found.removeAllViews();
+                                  if (list.isEmpty()) {
+                                      found.addView(text("No laptop found. Is tv_watch_server.py running, on the same Wi-Fi?", 15, 0xFFFFB74D));
+                                  }
+                                  for (final Discovery.Server s : list) {
+                                      found.addView(button("Use: " + s.name + "  (" + s.ip + ")", new View.OnClickListener() {
+                                          @Override
+                                          public void onClick(View v) {
+                                              Sender.prefs(MainActivity.this).edit()
+                                                      .putString("auto_host", s.ip).putString("auto_name", s.name)
+                                                      .putLong("auto_time", System.currentTimeMillis()).apply();
+                                              refresh();
+                                              Toast.makeText(MainActivity.this, "Connected to " + s.name, Toast.LENGTH_SHORT).show();
+                                          }
+                                      }));
+                                  }
+                                  refresh();
+                              }
+                          });
+                      }
+                  }).start();
               }
 
-              private void openAccessibility() {
-                  try {
-                      startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                  } catch (ActivityNotFoundException | SecurityException e) {
-                      Toast.makeText(this, "This TV has no Accessibility settings page.", Toast.LENGTH_LONG).show();
+              private void openUsageAccess() {
+                  Intent[] tries = new Intent[]{
+                          new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:" + getPackageName())),
+                          new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS),
+                  };
+                  for (Intent i : tries) {
+                      try {
+                          startActivity(i);
+                          return;
+                      } catch (ActivityNotFoundException | SecurityException ignored) {
+                          // try the next one
+                      }
                   }
+                  Toast.makeText(this, "This TV has no Usage access page. Apps opened from the CleanYourTV launcher are still reported.",
+                          Toast.LENGTH_LONG).show();
               }
           }
           EOF_FILE
@@ -744,6 +1136,7 @@ jobs:
           UDP port 47474 (Windows asks the first time: tick "Private networks").
           """
           import json
+          import os
           import queue
           import socket
           import threading
@@ -775,6 +1168,12 @@ jobs:
                   data, addr = s.recvfrom(4096)
                   try:
                       msg = json.loads(data.decode("utf-8"))
+                      if msg.get("type") == "discover":
+                          # The TV is looking for us: answer so it can list this computer and connect by itself.
+                          name = os.environ.get("SERVER_NAME") or socket.gethostname()
+                          reply = {"type": "server", "name": name, "port": HTTP_PORT}
+                          s.sendto(json.dumps(reply).encode("utf-8"), addr)
+                          continue
                       event = {
                           "label": str(msg.get("label", "")),
                           "package": str(msg.get("package", "")),
