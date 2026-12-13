@@ -555,9 +555,21 @@ jobs:
                   }
               }
 
-              static void send(Context c, String label, String pkg) {
+              static void sendIcon(Context c, String pkg, String pngBase64) {
                   try {
-                      sendJson(c, new JSONObject().put("label", label).put("package", pkg)
+                      sendJson(c, new JSONObject().put("type", "icon").put("package", pkg).put("png", pngBase64).toString());
+                  } catch (Exception ignored) {
+                      // nothing to send
+                  }
+              }
+
+              static void send(Context c, String label, String pkg) {
+                  send(c, label, pkg, false);
+              }
+
+              static void send(Context c, String label, String pkg, boolean system) {
+                  try {
+                      sendJson(c, new JSONObject().put("label", label).put("package", pkg).put("system", system)
                               .put("time", System.currentTimeMillis()).toString());
                   } catch (Exception ignored) {
                       // nothing to send
@@ -597,14 +609,24 @@ jobs:
           package com.glaze.appwatch;
 
           import android.content.Context;
+          import android.content.pm.ApplicationInfo;
           import android.content.pm.PackageManager;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.drawable.Drawable;
           import android.os.Handler;
           import android.os.Looper;
+          import android.util.Base64;
           import android.widget.Toast;
+
+          import java.io.ByteArrayOutputStream;
+          import java.util.HashMap;
+          import java.util.Map;
 
           /** Single place that turns "this package came to the front" into a toast and a message to the laptop. */
           final class Reporter {
               private static final Handler MAIN = new Handler(Looper.getMainLooper());
+              private static final Map<String, Long> ICON_SENT = new HashMap<>();
               private static String lastPkg = "";
               private static long lastTime = 0;
 
@@ -620,9 +642,12 @@ jobs:
                   lastTime = now;
 
                   String label = pkg;
+                  boolean system = false;
                   try {
                       PackageManager pm = app.getPackageManager();
-                      label = String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+                      ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                      label = String.valueOf(pm.getApplicationLabel(ai));
+                      system = (ai.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
                   } catch (Exception ignored) {
                       // keep the package name as the label
                   }
@@ -635,7 +660,35 @@ jobs:
                       }
                   });
                   Sender.prefs(app).edit().putString("last_label", label).putString("last_pkg", pkg).apply();
-                  Sender.send(app, label, pkg);
+
+                  // The icon goes first, so the laptop already has it when the row appears. Sent again every 5 minutes
+                  // so a laptop script that was restarted gets the icons back.
+                  Long sent = ICON_SENT.get(pkg);
+                  if (sent == null || now - sent > 5 * 60 * 1000) {
+                      ICON_SENT.put(pkg, now);
+                      String icon = iconBase64(app, pkg);
+                      if (icon != null) Sender.sendIcon(app, pkg, icon);
+                  }
+                  Sender.send(app, label, pkg, system);
+              }
+
+              /** The app's icon as a small PNG, base64 encoded; null if it cannot be drawn or is too big. */
+              private static String iconBase64(Context c, String pkg) {
+                  try {
+                      Drawable d = c.getPackageManager().getApplicationIcon(pkg);
+                      int size = 48;
+                      Bitmap bm = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                      Canvas cv = new Canvas(bm);
+                      d.setBounds(0, 0, size, size);
+                      d.draw(cv);
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      bm.compress(Bitmap.CompressFormat.PNG, 100, out);
+                      bm.recycle();
+                      if (out.size() > 20000) return null;
+                      return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+                  } catch (Throwable t) {
+                      return null;
+                  }
               }
           }
           EOF_FILE
@@ -1215,6 +1268,7 @@ jobs:
           Needs only Python 3. If the TV's messages do not arrive, allow Python through the firewall for
           UDP port 47474 (Windows asks the first time: tick "Private networks").
           """
+          import base64
           import json
           import os
           import queue
@@ -1227,6 +1281,7 @@ jobs:
           HTTP_PORT = 8000
           MAX_HISTORY = 500
 
+          icons = {}              # package name -> PNG bytes sent by the TV
           history = []            # newest last
           clients = []            # one queue per open browser tab
           lock = threading.Lock()
@@ -1236,6 +1291,13 @@ jobs:
               with lock:
                   history.append(event)
                   del history[:-MAX_HISTORY]
+                  for q in list(clients):
+                      q.put(event)
+
+
+          def broadcast(event):
+              """Tell open browser tabs about something that does not belong in the history."""
+              with lock:
                   for q in list(clients):
                       q.put(event)
 
@@ -1254,6 +1316,13 @@ jobs:
                           reply = {"type": "server", "name": name, "port": HTTP_PORT}
                           s.sendto(json.dumps(reply).encode("utf-8"), addr)
                           continue
+                      if msg.get("type") == "icon":
+                          png = base64.b64decode(msg.get("png", ""))
+                          pkg = str(msg.get("package", ""))
+                          if pkg and png.startswith(b"\x89PNG"):
+                              icons[pkg] = png
+                              broadcast({"kind": "icon", "package": pkg})
+                          continue
                       if msg.get("type") == "diag":
                           event = {"kind": "diag", "text": str(msg.get("text", "")), "time": time.time(), "from": addr[0]}
                           print("\n--- TV troubleshooting info (from %s) ---\n%s\n" % (addr[0], event["text"]), flush=True)
@@ -1262,6 +1331,7 @@ jobs:
                       event = {
                           "label": str(msg.get("label", "")),
                           "package": str(msg.get("package", "")),
+                          "system": bool(msg.get("system", False)),
                           "time": time.time(),
                           "from": addr[0],
                       }
@@ -1275,13 +1345,16 @@ jobs:
           <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
           <title>TV App Watch</title>
           <style>
-            :root{color-scheme:light dark;--bg:#fff;--fg:#14171a;--mut:#6b7280;--card:#f3f4f6;--acc:#0a7d5a;--line:#e5e7eb}
-            @media (prefers-color-scheme:dark){:root{--bg:#0e1113;--fg:#eef0f2;--mut:#8b949e;--card:#181c20;--acc:#3ddc97;--line:#262c31}}
+            :root{color-scheme:light dark;--bg:#fff;--fg:#14171a;--mut:#6b7280;--card:#f3f4f6;--acc:#0a7d5a;--line:#e5e7eb;--sys:#b45309;--sysbg:#fef3c7;--usr:#0a7d5a;--usrbg:#d1fae5}
+            @media (prefers-color-scheme:dark){:root{--bg:#0e1113;--fg:#eef0f2;--mut:#8b949e;--card:#181c20;--acc:#3ddc97;--line:#262c31;--sys:#fbbf24;--sysbg:#3a2e0b;--usr:#3ddc97;--usrbg:#0f2f22}}
             *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif}
-            main{max-width:860px;margin:0 auto;padding:24px 16px 64px}
+            main{max-width:900px;margin:0 auto;padding:24px 16px 64px}
             h1{font-size:14px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);margin:0 0 16px;font-weight:600}
             .now{background:var(--card);border-radius:16px;padding:24px;margin-bottom:24px}
-            .now .name{font-size:clamp(28px,6vw,48px);font-weight:700;line-height:1.1;word-break:break-word}
+            .nowhead{display:flex;gap:16px;align-items:center}
+            .nowhead img,.nowhead .ph{width:64px;height:64px;border-radius:14px;flex:none}
+            .ph{background:var(--line);display:flex;align-items:center;justify-content:center;font-weight:700;color:var(--mut)}
+            .now .name{font-size:clamp(26px,6vw,44px);font-weight:700;line-height:1.1;word-break:break-word}
             .now .pkg{font:clamp(15px,3vw,20px) ui-monospace,Menlo,Consolas,monospace;color:var(--acc);margin-top:8px;word-break:break-all}
             .row{display:flex;gap:8px;align-items:center;margin-top:16px;flex-wrap:wrap}
             button{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer}
@@ -1290,16 +1363,21 @@ jobs:
             .dot.ok{background:var(--acc)}
             .status{color:var(--mut);font-size:14px}
             table{width:100%;border-collapse:collapse} th{text-align:left;color:var(--mut);font-weight:500;font-size:13px}
-            td,th{padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+            td,th{padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:middle}
             td.pkg{font:14px ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
             td.t{color:var(--mut);white-space:nowrap;font-size:14px}
+            .appcell{display:flex;gap:10px;align-items:center}
+            .appcell img,.appcell .ph{width:32px;height:32px;border-radius:8px;flex:none}
+            .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:13px;font-weight:600}
+            .badge.system{color:var(--sys);background:var(--sysbg)} .badge.user{color:var(--usr);background:var(--usrbg)}
             .empty{color:var(--mut);padding:24px 0}
           </style></head><body><main>
           <h1>TV App Watch</h1>
           <div class="now">
-            <div class="name" id="name">Waiting for the TV…</div>
-            <div class="pkg" id="pkg">Open an app on the TV.</div>
-            <div class="row"><button id="copy">Copy package name</button>
+            <div class="nowhead"><div id="nowicon"></div><div>
+              <div class="name" id="name">Waiting for the TV…</div>
+              <div class="pkg" id="pkg">Open an app on the TV.</div></div></div>
+            <div class="row"><button id="copy">Copy package name</button><span id="nowtype"></span>
               <span class="status"><span class="dot" id="dot"></span><span id="st">connecting</span></span></div>
           </div>
           <div class="now" id="diagbox" style="display:none">
@@ -1309,33 +1387,49 @@ jobs:
           </div>
           <div class="row" style="margin:0 0 8px"><strong>History</strong>
             <button id="copyall">Copy all package names</button><button id="clear">Clear</button></div>
-          <table><thead><tr><th>Time</th><th>App</th><th>Package name</th></tr></thead><tbody id="rows"></tbody></table>
+          <table><thead><tr><th>Time</th><th>App</th><th>Package name</th><th>Type</th></tr></thead><tbody id="rows"></tbody></table>
           <div class="empty" id="empty">Nothing yet.</div>
           </main>
           <script>
           const $=id=>document.getElementById(id);
-          let items=[];
-          let lastDiag=null;
-          function showDiag(e){lastDiag=e;$('diagbox').style.display='block';$('diagtext').textContent=e.text;$('diagtime').textContent=fmt(e.time)}
+          let items=[], lastDiag=null, iconVer={};
           function fmt(t){return new Date(t*1000).toLocaleTimeString()}
+          function icon(e,cls){
+            const box=document.createElement('span'); box.style.display='contents';
+            const ph=document.createElement('div'); ph.className='ph'; ph.textContent=(e.label||e.package||'?').trim().charAt(0).toUpperCase();
+            const img=new Image(); img.alt=''; img.src='/icon/'+encodeURIComponent(e.package)+'?v='+(iconVer[e.package]||0);
+            img.onload=()=>{ph.replaceWith(img)}; if(cls)img.className=cls;
+            box.appendChild(ph); return box;
+          }
+          function badge(e){const b=document.createElement('span');b.className='badge '+(e.system?'system':'user');b.textContent=e.system?'System':'User';return b}
+          function showDiag(e){lastDiag=e;$('diagbox').style.display='block';$('diagtext').textContent=e.text;$('diagtime').textContent=fmt(e.time)}
           function render(){
             const d=items.filter(e=>e.kind==='diag'); if(d.length)showDiag(d[d.length-1]);
             const real=items.filter(e=>e.kind!=='diag');
-            $('empty').style.display=items.length?'none':'block';
+            $('empty').style.display=real.length?'none':'block';
             const rows=$('rows'); rows.textContent='';
             for(const e of real.slice().reverse()){
               const tr=document.createElement('tr');
-              for(const [cls,txt] of [['t',fmt(e.time)],['',e.label],['pkg',e.package]]){
-                const td=document.createElement('td'); if(cls)td.className=cls; td.textContent=txt; tr.appendChild(td);
-              }
+              const t=document.createElement('td'); t.className='t'; t.textContent=fmt(e.time); tr.appendChild(t);
+              const a=document.createElement('td'); const cell=document.createElement('div'); cell.className='appcell'; cell.appendChild(icon(e));
+              const nm=document.createElement('span'); nm.textContent=e.label; cell.appendChild(nm); a.appendChild(cell); tr.appendChild(a);
+              const p=document.createElement('td'); p.className='pkg'; p.textContent=e.package; tr.appendChild(p);
+              const ty=document.createElement('td'); ty.appendChild(badge(e)); tr.appendChild(ty);
               rows.appendChild(tr);
             }
             const last=real[real.length-1];
-            if(last){$('name').textContent=last.label||last.package;$('pkg').textContent=last.package}
+            $('nowicon').textContent=''; $('nowtype').textContent='';
+            if(last){
+              $('name').textContent=last.label||last.package; $('pkg').textContent=last.package;
+              $('nowicon').appendChild(icon(last)); $('nowtype').appendChild(badge(last));
+            }
           }
-          function add(e){items.push(e);render()}
-          $('copydiag').onclick=()=>{navigator.clipboard&&lastDiag&&navigator.clipboard.writeText(lastDiag.text)};
+          function add(e){
+            if(e.kind==='icon'){iconVer[e.package]=Date.now();render();return}
+            items.push(e);render()
+          }
           $('copy').onclick=()=>{const p=$('pkg').textContent;navigator.clipboard&&navigator.clipboard.writeText(p)};
+          $('copydiag').onclick=()=>{navigator.clipboard&&lastDiag&&navigator.clipboard.writeText(lastDiag.text)};
           $('copyall').onclick=()=>{const u=[...new Set(items.filter(e=>e.kind!=='diag').map(e=>e.package))].join('\n');navigator.clipboard&&navigator.clipboard.writeText(u)};
           $('clear').onclick=()=>{items=[];$('name').textContent='Waiting for the TV…';$('pkg').textContent='Open an app on the TV.';render()};
           function connect(){
@@ -1390,6 +1484,18 @@ jobs:
                           with lock:
                               if q in clients:
                                   clients.remove(q)
+                  elif self.path.startswith("/icon/"):
+                      from urllib.parse import unquote
+                      png = icons.get(unquote(self.path[len("/icon/"):].split("?")[0]))
+                      if png is None:
+                          self.send_error(404)
+                          return
+                      self.send_response(200)
+                      self.send_header("Content-Type", "image/png")
+                      self.send_header("Content-Length", str(len(png)))
+                      self.send_header("Cache-Control", "no-cache")
+                      self.end_headers()
+                      self.wfile.write(png)
                   elif self.path == "/history":
                       body = json.dumps(history).encode()
                       self.send_response(200)
