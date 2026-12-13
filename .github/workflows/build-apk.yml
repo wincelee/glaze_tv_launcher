@@ -1,10 +1,12 @@
-name: Build Glaze TV launcher + App List APKs
+name: Build Glaze TV launcher + App List + App Watch APKs
 
 # Put this file in your repo at: .github/workflows/build-apk.yml
-# Then: Actions tab -> "Build Glaze TV launcher + App List APKs" -> Run workflow.
-# Two APKs come out (Artifacts, and the repo's Releases page):
+# Then: Actions tab -> "Build Glaze TV launcher + App List + App Watch APKs" -> Run workflow.
+# Three APKs and one laptop script come out (Artifacts, and the repo's Releases page):
 #   cleanyourtv-launcher.apk  the Apple TV-style home screen (Netflix + Chrome in the dock, working Inputs button)
 #   app-list.apk              lists every installed app with its package name; OK on a row opens its Disable page
+#   app-watch.apk             pops up the name + package of each app you open and sends it to your laptop
+#   tv_watch_server.py        run on the laptop (python3 tv_watch_server.py), then open http://localhost:8000
 
 on:
   workflow_dispatch:
@@ -350,10 +352,596 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --console=plain
 
+      - name: Create App Watch app
+        run: |
+          mkdir -p watcher/app/src/main/java/com/glaze/appwatch watcher/app/src/main/res/xml watcher/app/src/main/res/values
+          cp -r src/launcher/gradle src/launcher/gradlew src/launcher/build.gradle src/launcher/settings.gradle src/launcher/gradle.properties watcher/
+          sed -i 's/rootProject.name = "tvhome"/rootProject.name = "appwatch"/' watcher/settings.gradle
+          cat > watcher/app/build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.glaze.appwatch'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.glaze.appwatch'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      // Sideloaded only: signed with the debug key.
+                      signingConfig signingConfigs.debug
+                  }
+              }
+
+              lint {
+                  checkReleaseBuilds false
+                  abortOnError false
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF_FILE
+          cat > watcher/app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <uses-feature android:name="android.software.leanback" android:required="false" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <uses-feature android:name="android.hardware.wifi" android:required="false" />
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <!-- Lets the app turn a package name into the app's display name on Android 11+. -->
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+                  tools:ignore="QueryAllPackagesPermission" />
+
+              <application
+                  android:label="App Watch"
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+                  android:allowBackup="false">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".WatchService"
+                      android:exported="true"
+                      android:label="App Watch"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > watcher/app/src/main/res/xml/accessibility_config.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canRetrieveWindowContent="false"
+              android:description="@string/service_description"
+              android:notificationTimeout="100" />
+          EOF_FILE
+          cat > watcher/app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="service_description">Shows the name and package name of each app you open, and sends it to your laptop. It does not read what is on the screen.</string>
+          </resources>
+          EOF_FILE
+          cat > watcher/app/src/main/java/com/glaze/appwatch/Sender.java <<'EOF_FILE'
+          package com.glaze.appwatch;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.net.DhcpInfo;
+          import android.net.wifi.WifiManager;
+
+          import org.json.JSONObject;
+
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.InetAddress;
+          import java.util.LinkedHashSet;
+          import java.util.Set;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          /** Sends "app opened" messages to the laptop as UDP packets (no setup needed: they are broadcast on the LAN). */
+          final class Sender {
+              static final int PORT = 47474;
+              static final String PREFS = "appwatch";
+              private static final ExecutorService EXEC = Executors.newSingleThreadExecutor();
+
+              private Sender() {}
+
+              static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              /** Laptop address typed in the app; empty means "broadcast to the whole local network". */
+              static String host(Context c) {
+                  return prefs(c).getString("host", "");
+              }
+
+              static void send(Context c, String label, String pkg) {
+                  final Context app = c.getApplicationContext();
+                  final String host = host(app).trim();
+                  final String json;
+                  try {
+                      json = new JSONObject().put("label", label).put("package", pkg)
+                              .put("time", System.currentTimeMillis()).toString();
+                  } catch (Exception e) {
+                      return;
+                  }
+                  EXEC.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          Set<String> targets = new LinkedHashSet<>();
+                          if (!host.isEmpty()) {
+                              targets.add(host);
+                          } else {
+                              targets.add("255.255.255.255");
+                              String subnet = subnetBroadcast(app);
+                              if (subnet != null) targets.add(subnet);
+                          }
+                          byte[] data = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                          try (DatagramSocket s = new DatagramSocket()) {
+                              s.setBroadcast(true);
+                              for (String t : targets) {
+                                  try {
+                                      s.send(new DatagramPacket(data, data.length, InetAddress.getByName(t), PORT));
+                                  } catch (Exception ignored) {
+                                      // try the next target
+                                  }
+                              }
+                          } catch (Exception ignored) {
+                              // no network right now; the next app switch tries again
+                          }
+                      }
+                  });
+              }
+
+              /** x.y.z.255 style address for Wi-Fi, since some routers drop 255.255.255.255. Null on Ethernet. */
+              @SuppressWarnings("deprecation")
+              private static String subnetBroadcast(Context c) {
+                  try {
+                      WifiManager wm = (WifiManager) c.getSystemService(Context.WIFI_SERVICE);
+                      if (wm == null) return null;
+                      DhcpInfo d = wm.getDhcpInfo();
+                      if (d == null || d.ipAddress == 0 || d.netmask == 0) return null;
+                      int bcast = (d.ipAddress & d.netmask) | ~d.netmask;
+                      return (bcast & 0xFF) + "." + ((bcast >> 8) & 0xFF) + "." + ((bcast >> 16) & 0xFF) + "." + ((bcast >> 24) & 0xFF);
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+          }
+          EOF_FILE
+          cat > watcher/app/src/main/java/com/glaze/appwatch/WatchService.java <<'EOF_FILE'
+          package com.glaze.appwatch;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.pm.PackageManager;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.widget.Toast;
+
+          /** Runs in the background once enabled in Accessibility settings. Reports each app that comes to the front. */
+          public class WatchService extends AccessibilityService {
+              private String last = "";
+
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent event) {
+                  if (event == null || event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
+                  CharSequence p = event.getPackageName();
+                  if (p == null) return;
+                  String pkg = p.toString();
+
+                  // Popups, volume bars and our own screens are not "the app you opened".
+                  if (pkg.equals(getPackageName()) || pkg.equals("com.android.systemui")) return;
+                  CharSequence cn = event.getClassName();
+                  String cls = cn == null ? "" : cn.toString();
+                  if (cls.startsWith("android.widget.") || cls.startsWith("android.view.")) return;
+
+                  if (pkg.equals(last)) return;
+                  last = pkg;
+
+                  String label = pkg;
+                  try {
+                      PackageManager pm = getPackageManager();
+                      label = String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+                  } catch (Exception ignored) {
+                      // keep the package name as the label
+                  }
+
+                  Toast.makeText(this, label + "\n" + pkg, Toast.LENGTH_LONG).show();
+                  Sender.prefs(this).edit().putString("last_label", label).putString("last_pkg", pkg).apply();
+                  Sender.send(this, label, pkg);
+              }
+
+              @Override
+              public void onInterrupt() {
+              }
+          }
+          EOF_FILE
+          cat > watcher/app/src/main/java/com/glaze/appwatch/MainActivity.java <<'EOF_FILE'
+          package com.glaze.appwatch;
+
+          import android.app.Activity;
+          import android.content.ActivityNotFoundException;
+          import android.content.ComponentName;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.text.InputType;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          /** Status and setup screen for the app watcher. The watching itself is done by WatchService. */
+          public class MainActivity extends Activity {
+              private TextView status;
+              private TextView lastSeen;
+              private EditText host;
+
+              private TextView text(String s, int sp, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(sp);
+                  t.setTextColor(color);
+                  t.setPadding(0, 12, 0, 12);
+                  return t;
+              }
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(96, 48, 96, 48);
+
+                  root.addView(text("App Watch", 28, Color.WHITE));
+                  status = text("", 18, Color.WHITE);
+                  root.addView(status);
+
+                  Button access = new Button(this);
+                  access.setAllCaps(false);
+                  access.setText("1. Open Accessibility settings (turn on \"App Watch\")");
+                  access.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          openAccessibility();
+                      }
+                  });
+                  root.addView(access);
+
+                  root.addView(text("2. Laptop address (leave empty to find the laptop automatically)", 16, 0xFFBBBBBB));
+                  host = new EditText(this);
+                  host.setSingleLine(true);
+                  host.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+                  host.setHint("e.g. 192.168.1.20");
+                  host.setTextColor(Color.WHITE);
+                  host.setHintTextColor(0xFF777777);
+                  host.setText(Sender.host(this));
+                  root.addView(host);
+
+                  Button save = new Button(this);
+                  save.setAllCaps(false);
+                  save.setText("Save address");
+                  save.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          Sender.prefs(MainActivity.this).edit().putString("host", host.getText().toString().trim()).apply();
+                          Toast.makeText(MainActivity.this, "Saved", Toast.LENGTH_SHORT).show();
+                      }
+                  });
+                  root.addView(save);
+
+                  Button test = new Button(this);
+                  test.setAllCaps(false);
+                  test.setText("3. Send a test message to the laptop");
+                  test.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          Sender.prefs(MainActivity.this).edit().putString("host", host.getText().toString().trim()).apply();
+                          Sender.send(MainActivity.this, "App Watch test", getPackageName());
+                          Toast.makeText(MainActivity.this, "Sent. Check the browser on the laptop.", Toast.LENGTH_LONG).show();
+                      }
+                  });
+                  root.addView(test);
+
+                  lastSeen = text("", 16, 0xFFBBBBBB);
+                  root.addView(lastSeen);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(Color.BLACK);
+                  scroll.setFillViewport(true);
+                  scroll.addView(root, new ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  setContentView(scroll);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  status.setText(isEnabled()
+                          ? "Status: RUNNING. Open any app and a message with its package name will pop up."
+                          : "Status: OFF. Do step 1 first.");
+                  String pkg = Sender.prefs(this).getString("last_pkg", "");
+                  lastSeen.setText(pkg.isEmpty() ? "No app seen yet."
+                          : "Last app seen: " + Sender.prefs(this).getString("last_label", "") + "  (" + pkg + ")");
+              }
+
+              private boolean isEnabled() {
+                  String enabled = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+                  if (enabled == null) return false;
+                  String me = new ComponentName(this, WatchService.class).flattenToString();
+                  String meShort = new ComponentName(this, WatchService.class).flattenToShortString();
+                  for (String s : enabled.split(":")) {
+                      if (s.equalsIgnoreCase(me) || s.equalsIgnoreCase(meShort)) return true;
+                  }
+                  return false;
+              }
+
+              private void openAccessibility() {
+                  try {
+                      startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                  } catch (ActivityNotFoundException | SecurityException e) {
+                      Toast.makeText(this, "This TV has no Accessibility settings page.", Toast.LENGTH_LONG).show();
+                  }
+              }
+          }
+          EOF_FILE
+
+      - name: Build App Watch APK
+        working-directory: watcher
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+          ./gradlew assembleRelease --console=plain
+
+      - name: Create laptop server script
+        run: |
+          cat > tv_watch_server.py <<'EOF_FILE'
+          #!/usr/bin/env python3
+          """TV App Watch: shows the app currently open on your TV, live, in a browser on this computer.
+
+          Run:   python3 tv_watch_server.py        (Windows: py tv_watch_server.py)
+          Open:  http://localhost:8000
+          Needs only Python 3. If the TV's messages do not arrive, allow Python through the firewall for
+          UDP port 47474 (Windows asks the first time: tick "Private networks").
+          """
+          import json
+          import queue
+          import socket
+          import threading
+          import time
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          UDP_PORT = 47474
+          HTTP_PORT = 8000
+          MAX_HISTORY = 500
+
+          history = []            # newest last
+          clients = []            # one queue per open browser tab
+          lock = threading.Lock()
+
+
+          def publish(event):
+              with lock:
+                  history.append(event)
+                  del history[:-MAX_HISTORY]
+                  for q in list(clients):
+                      q.put(event)
+
+
+          def udp_listener():
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              s.bind(("0.0.0.0", UDP_PORT))
+              while True:
+                  data, addr = s.recvfrom(4096)
+                  try:
+                      msg = json.loads(data.decode("utf-8"))
+                      event = {
+                          "label": str(msg.get("label", "")),
+                          "package": str(msg.get("package", "")),
+                          "time": time.time(),
+                          "from": addr[0],
+                      }
+                  except Exception:
+                      continue
+                  print(time.strftime("%H:%M:%S"), event["label"], "|", event["package"], "|", addr[0], flush=True)
+                  publish(event)
+
+
+          PAGE = r"""<!doctype html>
+          <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>TV App Watch</title>
+          <style>
+            :root{color-scheme:light dark;--bg:#fff;--fg:#14171a;--mut:#6b7280;--card:#f3f4f6;--acc:#0a7d5a;--line:#e5e7eb}
+            @media (prefers-color-scheme:dark){:root{--bg:#0e1113;--fg:#eef0f2;--mut:#8b949e;--card:#181c20;--acc:#3ddc97;--line:#262c31}}
+            *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif}
+            main{max-width:860px;margin:0 auto;padding:24px 16px 64px}
+            h1{font-size:14px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);margin:0 0 16px;font-weight:600}
+            .now{background:var(--card);border-radius:16px;padding:24px;margin-bottom:24px}
+            .now .name{font-size:clamp(28px,6vw,48px);font-weight:700;line-height:1.1;word-break:break-word}
+            .now .pkg{font:clamp(15px,3vw,20px) ui-monospace,Menlo,Consolas,monospace;color:var(--acc);margin-top:8px;word-break:break-all}
+            .row{display:flex;gap:8px;align-items:center;margin-top:16px;flex-wrap:wrap}
+            button{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer}
+            button:hover{border-color:var(--acc)}
+            .dot{width:10px;height:10px;border-radius:50%;background:#d97706;display:inline-block;margin-right:6px}
+            .dot.ok{background:var(--acc)}
+            .status{color:var(--mut);font-size:14px}
+            table{width:100%;border-collapse:collapse} th{text-align:left;color:var(--mut);font-weight:500;font-size:13px}
+            td,th{padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+            td.pkg{font:14px ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
+            td.t{color:var(--mut);white-space:nowrap;font-size:14px}
+            .empty{color:var(--mut);padding:24px 0}
+          </style></head><body><main>
+          <h1>TV App Watch</h1>
+          <div class="now">
+            <div class="name" id="name">Waiting for the TV…</div>
+            <div class="pkg" id="pkg">Open an app on the TV.</div>
+            <div class="row"><button id="copy">Copy package name</button>
+              <span class="status"><span class="dot" id="dot"></span><span id="st">connecting</span></span></div>
+          </div>
+          <div class="row" style="margin:0 0 8px"><strong>History</strong>
+            <button id="copyall">Copy all package names</button><button id="clear">Clear</button></div>
+          <table><thead><tr><th>Time</th><th>App</th><th>Package name</th></tr></thead><tbody id="rows"></tbody></table>
+          <div class="empty" id="empty">Nothing yet.</div>
+          </main>
+          <script>
+          const $=id=>document.getElementById(id);
+          let items=[];
+          function fmt(t){return new Date(t*1000).toLocaleTimeString()}
+          function render(){
+            $('empty').style.display=items.length?'none':'block';
+            const rows=$('rows'); rows.textContent='';
+            for(const e of items.slice().reverse()){
+              const tr=document.createElement('tr');
+              for(const [cls,txt] of [['t',fmt(e.time)],['',e.label],['pkg',e.package]]){
+                const td=document.createElement('td'); if(cls)td.className=cls; td.textContent=txt; tr.appendChild(td);
+              }
+              rows.appendChild(tr);
+            }
+            const last=items[items.length-1];
+            if(last){$('name').textContent=last.label||last.package;$('pkg').textContent=last.package}
+          }
+          function add(e){items.push(e);render()}
+          $('copy').onclick=()=>{const p=$('pkg').textContent;navigator.clipboard&&navigator.clipboard.writeText(p)};
+          $('copyall').onclick=()=>{const u=[...new Set(items.map(e=>e.package))].join('\n');navigator.clipboard&&navigator.clipboard.writeText(u)};
+          $('clear').onclick=()=>{items=[];$('name').textContent='Waiting for the TV…';$('pkg').textContent='Open an app on the TV.';render()};
+          function connect(){
+            const es=new EventSource('/events');
+            es.onopen=()=>{$('dot').className='dot ok';$('st').textContent='live'};
+            es.onerror=()=>{$('dot').className='dot';$('st').textContent='reconnecting'};
+            es.addEventListener('hist',m=>{items=JSON.parse(m.data);render()});
+            es.onmessage=m=>add(JSON.parse(m.data));
+          }
+          connect();
+          </script></body></html>
+          """
+
+
+          class Handler(BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+
+              def log_message(self, *a):
+                  pass
+
+              def do_GET(self):
+                  if self.path in ("/", "/index.html"):
+                      body = PAGE.encode("utf-8")
+                      self.send_response(200)
+                      self.send_header("Content-Type", "text/html; charset=utf-8")
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      self.wfile.write(body)
+                  elif self.path == "/events":
+                      self.send_response(200)
+                      self.send_header("Content-Type", "text/event-stream")
+                      self.send_header("Cache-Control", "no-cache")
+                      self.send_header("Connection", "keep-alive")
+                      self.end_headers()
+                      q = queue.Queue()
+                      with lock:
+                          clients.append(q)
+                          snapshot = list(history)
+                      try:
+                          self.wfile.write(("event: hist\ndata: %s\n\n" % json.dumps(snapshot)).encode())
+                          self.wfile.flush()
+                          while True:
+                              try:
+                                  ev = q.get(timeout=15)
+                                  self.wfile.write(("data: %s\n\n" % json.dumps(ev)).encode())
+                              except queue.Empty:
+                                  self.wfile.write(b": keep-alive\n\n")
+                              self.wfile.flush()
+                      except (BrokenPipeError, ConnectionResetError, OSError):
+                          pass
+                      finally:
+                          with lock:
+                              if q in clients:
+                                  clients.remove(q)
+                  elif self.path == "/history":
+                      body = json.dumps(history).encode()
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/json")
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      self.wfile.write(body)
+                  else:
+                      self.send_error(404)
+
+
+          def lan_ips():
+              ips = set()
+              try:
+                  for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                      ips.add(info[4][0])
+              except Exception:
+                  pass
+              try:
+                  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                  s.connect(("10.255.255.255", 1))
+                  ips.add(s.getsockname()[0])
+                  s.close()
+              except Exception:
+                  pass
+              return sorted(i for i in ips if not i.startswith("127."))
+
+
+          if __name__ == "__main__":
+              threading.Thread(target=udp_listener, daemon=True).start()
+              print("Listening for the TV on UDP port %d" % UDP_PORT)
+              print("Open in your browser:  http://localhost:%d" % HTTP_PORT)
+              ips = lan_ips()
+              if ips:
+                  print("This computer's address (if the TV app asks for it): " + ", ".join(ips))
+              try:
+                  ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler).serve_forever()
+              except KeyboardInterrupt:
+                  pass
+          EOF_FILE
+
       - name: Collect APKs
         run: |
           cp src/launcher/app/build/outputs/apk/release/app-release.apk cleanyourtv-launcher.apk
           cp lister/app/build/outputs/apk/release/app-release.apk app-list.apk
+          cp watcher/app/build/outputs/apk/release/app-release.apk app-watch.apk
           ls -l *.apk
 
       - uses: actions/upload-artifact@v4
@@ -362,6 +950,8 @@ jobs:
           path: |
             cleanyourtv-launcher.apk
             app-list.apk
+            app-watch.apk
+            tv_watch_server.py
 
       - name: Publish to a release (easy to download on the TV)
         uses: softprops/action-gh-release@v2
@@ -371,3 +961,5 @@ jobs:
           files: |
             cleanyourtv-launcher.apk
             app-list.apk
+            app-watch.apk
+            tv_watch_server.py
