@@ -2,10 +2,11 @@ name: Build Glaze TV launcher + App List + App Watch APKs
 
 # Put this file in your repo at: .github/workflows/build-apk.yml
 # Then: Actions tab -> "Build Glaze TV launcher + App List + App Watch APKs" -> Run workflow.
-# Three APKs and one laptop script come out (Artifacts, and the repo's Releases page):
+# Four APKs and one laptop script come out (Artifacts, and the repo's Releases page):
 #   cleanyourtv-launcher.apk  the Apple TV-style home screen (Netflix + Chrome in the dock, working Inputs button)
 #   app-list.apk              every installed app with tabs (All/User/System) and Launch, Uninstall and Info buttons
 #   app-watch.apk             pops up the name + package of each app you open and sends it to your laptop
+#   key-shot.apk              screenshot of the TV on the laptop's button (and on a remote key, if the TV allows it)
 #   tv_watch_server.py        run on the laptop (python3 tv_watch_server.py), then open http://localhost:8000
 
 on:
@@ -122,9 +123,9 @@ jobs:
 
       - name: Create App List app
         run: |
-          mkdir -p lister/app/src/main/java/com/glaze/applist
+          mkdir -p lister/app/src/main/java/com/glaze/applist lister/app/src/main/res/xml lister/app/src/main/res/values
           cp -r src/launcher/gradle src/launcher/gradlew src/launcher/build.gradle src/launcher/settings.gradle src/launcher/gradle.properties lister/
-          sed -i 's/rootProject.name = "tvhome"/rootProject.name = "applist"/' lister/settings.gradle
+          sed -i 's/rootProject.name = "tvhome"/rootProject.name = "lister"/' lister/settings.gradle
           cat > lister/app/build.gradle <<'EOF_FILE'
           plugins {
               id 'com.android.application'
@@ -668,7 +669,7 @@ jobs:
         run: |
           mkdir -p watcher/app/src/main/java/com/glaze/appwatch watcher/app/src/main/res/xml watcher/app/src/main/res/values
           cp -r src/launcher/gradle src/launcher/gradlew src/launcher/build.gradle src/launcher/settings.gradle src/launcher/gradle.properties watcher/
-          sed -i 's/rootProject.name = "tvhome"/rootProject.name = "appwatch"/' watcher/settings.gradle
+          sed -i 's/rootProject.name = "tvhome"/rootProject.name = "watcher"/' watcher/settings.gradle
           cat > watcher/app/build.gradle <<'EOF_FILE'
           plugins {
               id 'com.android.application'
@@ -1049,10 +1050,12 @@ jobs:
               static final class Server {
                   final String name;
                   final String ip;
+                  final int port;
 
-                  Server(String name, String ip) {
+                  Server(String name, String ip, int port) {
                       this.name = name;
                       this.ip = ip;
+                      this.port = port;
                   }
               }
 
@@ -1108,7 +1111,7 @@ jobs:
                                       java.nio.charset.StandardCharsets.UTF_8));
                               if (!"server".equals(j.optString("type"))) continue;
                               String ip = p.getAddress().getHostAddress();
-                              if (!found.containsKey(ip)) found.put(ip, new Server(j.optString("name", ip), ip));
+                              if (!found.containsKey(ip)) found.put(ip, new Server(j.optString("name", ip), ip, j.optInt("port", 8000)));
                           } catch (java.net.SocketTimeoutException e) {
                               // keep waiting until the deadline
                           } catch (Exception ignored) {
@@ -1132,7 +1135,7 @@ jobs:
                           break;
                       }
                   }
-                  Sender.prefs(c).edit().putString("auto_host", first.ip).putString("auto_name", first.name)
+                  Sender.prefs(c).edit().putString("auto_host", first.ip).putString("auto_name", first.name).putInt("auto_port", first.port)
                           .putLong("auto_time", System.currentTimeMillis()).apply();
               }
           }
@@ -2045,6 +2048,1201 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --console=plain
 
+      - name: Create Key Shot app
+        run: |
+          mkdir -p keyshot/app/src/main/java/com/glaze/keyshot keyshot/app/src/main/res/xml keyshot/app/src/main/res/values
+          cp -r src/launcher/gradle src/launcher/gradlew src/launcher/build.gradle src/launcher/settings.gradle src/launcher/gradle.properties keyshot/
+          sed -i 's/rootProject.name = "tvhome"/rootProject.name = "keyshot"/' keyshot/settings.gradle
+          cat > keyshot/app/build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.glaze.keyshot'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.glaze.keyshot'
+                  minSdk 26
+                  // 30 keeps the background service simple on Android 11 TVs.
+                  targetSdk 30
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      // Sideloaded only: signed with the debug key.
+                      signingConfig signingConfigs.debug
+                  }
+              }
+
+              lint {
+                  checkReleaseBuilds false
+                  abortOnError false
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF_FILE
+          cat > keyshot/app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <uses-feature android:name="android.software.leanback" android:required="false" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <uses-feature android:name="android.hardware.wifi" android:required="false" />
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <!-- Turns a package name into the app's display name on Android 11+. -->
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+                  tools:ignore="QueryAllPackagesPermission" />
+              <!-- Optional: lets the app see which app is in front once you turn it on in Usage access. -->
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+                  tools:ignore="ProtectedPermissions" />
+
+              <!-- usesCleartextTraffic: the laptop script is plain http on your own network. -->
+              <application
+                  android:label="Key Shot"
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+                  android:allowBackup="false"
+                  android:usesCleartextTraffic="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".ShotService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+
+                  <service
+                      android:name=".KeyService"
+                      android:exported="true"
+                      android:label="Key Shot"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/key_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > keyshot/app/src/main/res/xml/key_config.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagRequestFilterKeyEvents"
+              android:canRequestFilterKeyEvents="true"
+              android:canRetrieveWindowContent="false"
+              android:description="@string/service_description"
+              android:notificationTimeout="100" />
+          EOF_FILE
+          cat > keyshot/app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="service_description">Notices when you press the remote button you chose (for example Netflix) and takes a screenshot. It does not read what is on the screen.</string>
+          </resources>
+          EOF_FILE
+          cat > keyshot/app/src/main/java/com/glaze/keyshot/Sender.java <<'EOF_FILE'
+          package com.glaze.keyshot;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+
+          /** Where the laptop is. Found automatically by Discovery; a typed address is the backup. */
+          final class Sender {
+              static final int PORT = 47474;          // the laptop script's discovery port (UDP)
+              static final String PREFS = "keyshot";
+              private static final long AUTO_MAX_AGE_MS = 5 * 60 * 1000;
+
+              private Sender() {}
+
+              static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              /** Laptop address typed by hand: the backup. */
+              static String host(Context c) {
+                  return prefs(c).getString("host", "").trim();
+              }
+
+              /** Laptop found automatically, if one answered recently. */
+              static String autoHost(Context c) {
+                  SharedPreferences p = prefs(c);
+                  if (System.currentTimeMillis() - p.getLong("auto_time", 0) > AUTO_MAX_AGE_MS) return "";
+                  return p.getString("auto_host", "");
+              }
+
+              /** "http://address:port" of the laptop's web server, or null when no laptop is known. */
+              static String base(Context c) {
+                  String h = autoHost(c);
+                  int port = prefs(c).getInt("auto_port", 8000);
+                  if (h.isEmpty()) {
+                      h = host(c);
+                      port = 8000;
+                  }
+                  return h.isEmpty() ? null : "http://" + h + ":" + port;
+              }
+          }
+          EOF_FILE
+          cat > keyshot/app/src/main/java/com/glaze/keyshot/Discovery.java <<'EOF_FILE'
+          package com.glaze.keyshot;
+
+          import org.json.JSONObject;
+
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.Inet4Address;
+          import java.net.InetAddress;
+          import java.net.InterfaceAddress;
+          import java.net.NetworkInterface;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.Enumeration;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          /** Finds laptops running tv_watch_server.py on the local network. Blocking: call from a background thread. */
+          final class Discovery {
+              static final class Server {
+                  final String name;
+                  final String ip;
+                  final int port;
+
+                  Server(String name, String ip, int port) {
+                      this.name = name;
+                      this.ip = ip;
+                      this.port = port;
+                  }
+              }
+
+              private Discovery() {}
+
+              static List<Server> scan() {
+                  Map<String, Server> found = new LinkedHashMap<>();
+                  try (DatagramSocket s = new DatagramSocket()) {
+                      s.setBroadcast(true);
+                      s.setSoTimeout(250);
+                      byte[] ask = "{\"type\":\"discover\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+                      List<InetAddress> targets = new ArrayList<>();
+                      List<String> own = new ArrayList<>();
+                      try {
+                          targets.add(InetAddress.getByName("255.255.255.255"));
+                          Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+                          for (NetworkInterface ni : Collections.list(nis)) {
+                              if (!ni.isUp() || ni.isLoopback()) continue;
+                              for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                                  InetAddress a = ia.getAddress();
+                                  if (!(a instanceof Inet4Address)) continue;
+                                  own.add(a.getHostAddress());
+                                  if (ia.getBroadcast() != null) targets.add(ia.getBroadcast());
+                                  // Some routers drop broadcasts, and Docker hides them: also ask every address in the /24.
+                                  byte[] b = a.getAddress();
+                                  for (int host = 1; host <= 254; host++) {
+                                      byte[] t = new byte[]{b[0], b[1], b[2], (byte) host};
+                                      targets.add(InetAddress.getByAddress(t));
+                                  }
+                              }
+                          }
+                      } catch (Exception ignored) {
+                          // use whatever targets were collected
+                      }
+
+                      for (InetAddress t : targets) {
+                          if (own.contains(t.getHostAddress())) continue;
+                          try {
+                              s.send(new DatagramPacket(ask, ask.length, t, Sender.PORT));
+                          } catch (Exception ignored) {
+                              // unreachable target, keep going
+                          }
+                      }
+
+                      long deadline = System.currentTimeMillis() + 2500;
+                      byte[] buf = new byte[2048];
+                      while (System.currentTimeMillis() < deadline) {
+                          try {
+                              DatagramPacket p = new DatagramPacket(buf, buf.length);
+                              s.receive(p);
+                              JSONObject j = new JSONObject(new String(p.getData(), 0, p.getLength(),
+                                      java.nio.charset.StandardCharsets.UTF_8));
+                              if (!"server".equals(j.optString("type"))) continue;
+                              String ip = p.getAddress().getHostAddress();
+                              if (!found.containsKey(ip)) found.put(ip, new Server(j.optString("name", ip), ip, j.optInt("port", 8000)));
+                          } catch (java.net.SocketTimeoutException e) {
+                              // keep waiting until the deadline
+                          } catch (Exception ignored) {
+                              // a stray packet that is not ours
+                          }
+                      }
+                  } catch (Exception ignored) {
+                      // no network
+                  }
+                  return new ArrayList<>(found.values());
+              }
+
+              /** Remember the first laptop found as the one to send to. */
+              static void remember(android.content.Context c, List<Server> list) {
+                  if (list.isEmpty()) return;
+                  Server first = list.get(0);
+                  String current = Sender.prefs(c).getString("auto_host", "");
+                  for (Server s : list) {
+                      if (s.ip.equals(current)) {
+                          first = s;
+                          break;
+                      }
+                  }
+                  Sender.prefs(c).edit().putString("auto_host", first.ip).putString("auto_name", first.name).putInt("auto_port", first.port)
+                          .putLong("auto_time", System.currentTimeMillis()).apply();
+              }
+          }
+          EOF_FILE
+          cat > keyshot/app/src/main/java/com/glaze/keyshot/Ui.java <<'EOF_FILE'
+          package com.glaze.keyshot;
+
+          import android.content.Context;
+          import android.content.res.ColorStateList;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.InsetDrawable;
+          import android.graphics.drawable.StateListDrawable;
+          import android.widget.Button;
+
+          /** Button look shared by every screen: a darker fill with a bright outline when focused or hovered. */
+          final class Ui {
+              static final int ACCENT = 0xFF3DDC97;
+
+              private Ui() {}
+
+              static int dp(Context c, int v) {
+                  return (int) (v * c.getResources().getDisplayMetrics().density);
+              }
+
+              private static GradientDrawable shape(Context c, int fill, int stroke) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(fill);
+                  g.setCornerRadius(dp(c, 8));
+                  if (stroke != 0) g.setStroke(dp(c, 3), stroke);
+                  return g;
+              }
+
+              private static Drawable background(Context c) {
+                  StateListDrawable s = new StateListDrawable();
+                  // Focused (remote) or hovered (mouse) or pressed: darker than the normal button, with an outline so it
+                  // still stands out on the black screen.
+                  Drawable dark = shape(c, 0xFF0A0C0E, ACCENT);
+                  s.addState(new int[]{android.R.attr.state_focused}, dark);
+                  s.addState(new int[]{android.R.attr.state_hovered}, shape(c, 0xFF0A0C0E, ACCENT));
+                  s.addState(new int[]{android.R.attr.state_pressed}, shape(c, 0xFF050607, ACCENT));
+                  s.addState(new int[]{android.R.attr.state_selected}, shape(c, 0xFF0F5E45, 0));
+                  s.addState(new int[]{-android.R.attr.state_enabled}, shape(c, 0xFF1E2226, 0));
+                  s.addState(new int[]{}, shape(c, 0xFF3A4047, 0));
+                  // A little space above and below, so stacked buttons do not touch.
+                  return new InsetDrawable(s, 0, dp(c, 3), 0, dp(c, 3));
+              }
+
+              static Button style(Button b) {
+                  Context c = b.getContext();
+                  b.setAllCaps(false);
+                  b.setBackground(background(c));
+                  b.setStateListAnimator(null);
+                  b.setTextColor(new ColorStateList(
+                          new int[][]{{-android.R.attr.state_enabled}, {}},
+                          new int[]{0xFF7C848C, 0xFFFFFFFF}));
+                  b.setMinHeight(dp(c, 48));
+                  b.setMinimumHeight(dp(c, 48));
+                  b.setPadding(dp(c, 16), dp(c, 6), dp(c, 16), dp(c, 6));
+                  b.setFocusable(true);
+                  return b;
+              }
+          }
+          EOF_FILE
+          cat > keyshot/app/src/main/java/com/glaze/keyshot/Foreground.java <<'EOF_FILE'
+          package com.glaze.keyshot;
+
+          import android.content.Context;
+          import android.content.pm.PackageManager;
+
+          /** Remembers which app was last seen in front, so a screenshot can say what it is a picture of. */
+          final class Foreground {
+              static volatile String pkg = "";
+
+              private Foreground() {}
+
+              static void set(String p) {
+                  if (p == null || p.isEmpty() || p.equals("com.glaze.keyshot") || p.equals("com.android.systemui")) return;
+                  pkg = p;
+              }
+
+              static String label(Context c) {
+                  String p = pkg;
+                  if (p.isEmpty()) return "unknown app";
+                  try {
+                      PackageManager pm = c.getPackageManager();
+                      return String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(p, 0)));
+                  } catch (Exception e) {
+                      return p;
+                  }
+              }
+          }
+          EOF_FILE
+          cat > keyshot/app/src/main/java/com/glaze/keyshot/KeyService.java <<'EOF_FILE'
+          package com.glaze.keyshot;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.SharedPreferences;
+          import android.os.SystemClock;
+          import android.view.KeyEvent;
+          import android.view.accessibility.AccessibilityEvent;
+
+          /** Needs to be switched on in Accessibility settings. Watches the remote's keys while any app is open. */
+          public class KeyService extends AccessibilityService {
+              private long lastTrigger = 0;
+
+              @Override
+              protected boolean onKeyEvent(KeyEvent e) {
+                  SharedPreferences p = Sender.prefs(this);
+                  int code = p.getInt("key_code", -1);
+                  if (code < 0) return false;
+                  int scan = p.getInt("key_scan", -1);
+                  boolean match = e.getKeyCode() == code && (code != KeyEvent.KEYCODE_UNKNOWN || e.getScanCode() == scan);
+                  if (!match) return false;
+                  if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
+                      long now = SystemClock.uptimeMillis();
+                      if (now - lastTrigger > 2000) {
+                          lastTrigger = now;
+                          ShotService.trigger(this, "remote key");
+                      }
+                  }
+                  // Blocking the key keeps the TV from also opening Netflix, so the screenshot is of the app you were in.
+                  return p.getBoolean("consume", true);
+              }
+
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent event) {
+                  if (event == null || event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
+                  CharSequence p = event.getPackageName();
+                  CharSequence cn = event.getClassName();
+                  String cls = cn == null ? "" : cn.toString();
+                  if (p == null || cls.startsWith("android.widget.") || cls.startsWith("android.view.")) return;
+                  Foreground.set(p.toString());
+              }
+
+              @Override
+              public void onInterrupt() {
+              }
+          }
+          EOF_FILE
+          cat > keyshot/app/src/main/java/com/glaze/keyshot/ShotService.java <<'EOF_FILE'
+          package com.glaze.keyshot;
+
+          import android.app.Activity;
+          import android.app.AppOpsManager;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.app.usage.UsageEvents;
+          import android.app.usage.UsageStatsManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.Bitmap;
+          import android.graphics.PixelFormat;
+          import android.hardware.display.DisplayManager;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.Image;
+          import android.media.ImageReader;
+          import android.media.projection.MediaProjection;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.HandlerThread;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.Process;
+          import android.util.DisplayMetrics;
+          import android.view.WindowManager;
+          import android.widget.Toast;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLEncoder;
+          import java.nio.ByteBuffer;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.atomic.AtomicBoolean;
+
+          /**
+           * Holds the screen-capture permission and does three jobs in the background:
+           * takes a screenshot when asked, sends it to the laptop, and listens for the laptop's "take a screenshot" button.
+           */
+          public class ShotService extends Service {
+              private static volatile ShotService instance;
+
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final ExecutorService uploader = Executors.newSingleThreadExecutor();
+              private HandlerThread captureThread;
+              private Handler bg;
+              private volatile MediaProjection projection;
+              private volatile boolean running = true;
+              private volatile boolean capturing = false;
+              private boolean loopsStarted = false;
+              private long lastQueryEnd = 0;
+
+              static boolean isReady() {
+                  ShotService s = instance;
+                  return s != null && s.projection != null;
+              }
+
+              /** Called by the key detector, the laptop button and the test button. */
+              static void trigger(Context c, String why) {
+                  ShotService s = instance;
+                  if (s == null || s.projection == null) {
+                      Toast.makeText(c.getApplicationContext(),
+                              "Key Shot: open the Key Shot app and allow screen capture first", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  s.capture(why);
+              }
+
+              static boolean hasUsageAccess(Context c) {
+                  try {
+                      AppOpsManager ops = (AppOpsManager) c.getSystemService(Context.APP_OPS_SERVICE);
+                      return ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), c.getPackageName())
+                              == AppOpsManager.MODE_ALLOWED;
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                  nm.createNotificationChannel(new NotificationChannel("keyshot", "Key Shot", NotificationManager.IMPORTANCE_MIN));
+              }
+
+              @SuppressWarnings("deprecation")
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent != null && intent.hasExtra("data")) {
+                      Notification n = new Notification.Builder(this, "keyshot")
+                              .setContentTitle("Key Shot is ready")
+                              .setSmallIcon(android.R.drawable.ic_menu_camera)
+                              .build();
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                      } else {
+                          startForeground(1, n);
+                      }
+                      try {
+                          MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                          MediaProjection mp = mpm.getMediaProjection(
+                                  intent.getIntExtra("code", Activity.RESULT_CANCELED), (Intent) intent.getParcelableExtra("data"));
+                          if (mp != null) {
+                              mp.registerCallback(new MediaProjection.Callback() {
+                                  @Override
+                                  public void onStop() {
+                                      projection = null;
+                                      result("The screen-capture permission ended. Open Key Shot and allow it again.");
+                                  }
+                              }, main);
+                          }
+                          projection = mp;
+                          instance = this;
+                          result(mp == null ? "The TV refused to give screen-capture access." : "Ready.");
+                      } catch (Throwable t) {
+                          result("Could not start screen capture: " + t);
+                      }
+                      startLoops();
+                  } else if (projection == null) {
+                      stopSelf();
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  running = false;
+                  instance = null;
+                  MediaProjection mp = projection;
+                  projection = null;
+                  if (mp != null) {
+                      try {
+                          mp.stop();
+                      } catch (Throwable ignored) {
+                          // already stopped
+                      }
+                  }
+                  if (captureThread != null) captureThread.quitSafely();
+                  uploader.shutdownNow();
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              // ------------------------------------------------------------------ background loops
+
+              private void startLoops() {
+                  if (loopsStarted) return;
+                  loopsStarted = true;
+                  captureThread = new HandlerThread("keyshot-capture");
+                  captureThread.start();
+                  bg = new Handler(captureThread.getLooper());
+
+                  // Which app is in front (only possible when Usage access is on), to label screenshots.
+                  main.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              pollForeground();
+                          } catch (Exception ignored) {
+                              // keep going
+                          }
+                          if (running) main.postDelayed(this, 1000);
+                      }
+                  });
+
+                  // Finds the laptop, and waits for its "take a screenshot" button.
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          long lastScan = 0;
+                          while (running) {
+                              long now = System.currentTimeMillis();
+                              long every = Sender.autoHost(ShotService.this).isEmpty() ? 10000 : 60000;
+                              if (now - lastScan > every) {
+                                  lastScan = now;
+                                  Discovery.remember(ShotService.this, Discovery.scan());
+                              }
+                              String base = Sender.base(ShotService.this);
+                              if (base == null) {
+                                  sleep(3000);
+                                  continue;
+                              }
+                              HttpURLConnection u = null;
+                              try {
+                                  u = (HttpURLConnection) new URL(base + "/command").openConnection();
+                                  u.setConnectTimeout(4000);
+                                  u.setReadTimeout(35000);
+                                  if (u.getResponseCode() == 200) {
+                                      String body = readAll(u.getInputStream());
+                                      if (body.contains("shot")) capture("laptop button");
+                                  }
+                              } catch (Exception e) {
+                                  sleep(3000);
+                              } finally {
+                                  if (u != null) u.disconnect();
+                              }
+                          }
+                      }
+                  }).start();
+              }
+
+              private static void sleep(long ms) {
+                  try {
+                      Thread.sleep(ms);
+                  } catch (InterruptedException ignored) {
+                      // shutting down
+                  }
+              }
+
+              private static String readAll(InputStream in) throws Exception {
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  byte[] buf = new byte[1024];
+                  int n;
+                  while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                  in.close();
+                  return out.toString("UTF-8");
+              }
+
+              private void pollForeground() {
+                  if (!hasUsageAccess(this)) return;
+                  UsageStatsManager um = (UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
+                  long now = System.currentTimeMillis();
+                  long begin = lastQueryEnd == 0 ? now - 10000 : lastQueryEnd - 2000;
+                  lastQueryEnd = now;
+                  UsageEvents events = um.queryEvents(begin, now);
+                  UsageEvents.Event e = new UsageEvents.Event();
+                  String current = null;
+                  while (events.hasNextEvent()) {
+                      events.getNextEvent(e);
+                      if (e.getEventType() == UsageEvents.Event.ACTIVITY_RESUMED) current = e.getPackageName();
+                  }
+                  Foreground.set(current);
+              }
+
+              // ------------------------------------------------------------------ taking the picture
+
+              private void toast(final String text) {
+                  main.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          Toast.makeText(getApplicationContext(), text, Toast.LENGTH_LONG).show();
+                      }
+                  });
+              }
+
+              private void result(String text) {
+                  Sender.prefs(this).edit().putString("last_result", text).putLong("last_result_time", System.currentTimeMillis()).apply();
+              }
+
+              private void capture(final String why) {
+                  final MediaProjection mp = projection;
+                  if (mp == null || bg == null) {
+                      toast("Key Shot: open the Key Shot app and allow screen capture first");
+                      return;
+                  }
+                  if (capturing) return;
+                  capturing = true;
+                  final String pkg = Foreground.pkg;
+                  final String label = Foreground.label(this);
+                  bg.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          new Grab(mp, why, pkg, label).start();
+                      }
+                  });
+              }
+
+              /** One screenshot: a short-lived virtual screen is mirrored into an image reader, and one frame is kept. */
+              private final class Grab {
+                  final MediaProjection mp;
+                  final String why, pkg, label;
+                  final AtomicBoolean done = new AtomicBoolean(false);
+                  ImageReader reader;
+                  VirtualDisplay display;
+                  int tw, th, frames;
+
+                  Grab(MediaProjection mp, String why, String pkg, String label) {
+                      this.mp = mp;
+                      this.why = why;
+                      this.pkg = pkg;
+                      this.label = label;
+                  }
+
+                  void start() {
+                      try {
+                          DisplayMetrics dm = new DisplayMetrics();
+                          ((WindowManager) getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
+                          tw = Math.min(dm.widthPixels, 1280);
+                          th = Math.max(1, Math.round(dm.heightPixels * (tw / (float) dm.widthPixels)));
+                          reader = ImageReader.newInstance(tw, th, PixelFormat.RGBA_8888, 2);
+                          reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+                              @Override
+                              public void onImageAvailable(ImageReader r) {
+                                  // The first frame can be empty; take the second.
+                                  if (++frames >= 2) finish();
+                              }
+                          }, bg);
+                          display = mp.createVirtualDisplay("keyshot", tw, th, dm.densityDpi,
+                                  DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, bg);
+                          bg.postDelayed(new Runnable() {
+                              @Override
+                              public void run() {
+                                  finish();
+                              }
+                          }, 1500);
+                      } catch (Throwable t) {
+                          cleanup();
+                          capturing = false;
+                          failed("could not start the capture: " + t);
+                      }
+                  }
+
+                  void cleanup() {
+                      try {
+                          if (display != null) display.release();
+                      } catch (Throwable ignored) {
+                          // already released
+                      }
+                      try {
+                          if (reader != null) reader.close();
+                      } catch (Throwable ignored) {
+                          // already closed
+                      }
+                  }
+
+                  void finish() {
+                      if (!done.compareAndSet(false, true)) return;
+                      byte[] jpg = null;
+                      boolean blank = false;
+                      String error = null;
+                      try {
+                          Image img = reader.acquireLatestImage();
+                          if (img == null) {
+                              error = "no picture came from the screen. This TV may block screen capture.";
+                          } else {
+                              try {
+                                  Image.Plane pl = img.getPlanes()[0];
+                                  ByteBuffer buf = pl.getBuffer();
+                                  int rowPixels = pl.getRowStride() / pl.getPixelStride();
+                                  Bitmap full = Bitmap.createBitmap(rowPixels, th, Bitmap.Config.ARGB_8888);
+                                  full.copyPixelsFromBuffer(buf);
+                                  Bitmap bm = Bitmap.createBitmap(full, 0, 0, tw, th);
+                                  blank = isBlank(bm);
+                                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                                  bm.compress(Bitmap.CompressFormat.JPEG, 85, out);
+                                  jpg = out.toByteArray();
+                              } finally {
+                                  img.close();
+                              }
+                          }
+                      } catch (Throwable t) {
+                          error = "could not read the picture: " + t;
+                      }
+                      cleanup();
+                      capturing = false;
+                      if (jpg == null) failed(error == null ? "unknown error" : error);
+                      else upload(jpg, blank, why, pkg, label);
+                  }
+              }
+
+              /** True when every sampled pixel is (nearly) black: protected video or a blocked capture. */
+              private static boolean isBlank(Bitmap bm) {
+                  for (int y = 0; y < 14; y++) {
+                      for (int x = 0; x < 24; x++) {
+                          int p = bm.getPixel(x * bm.getWidth() / 24, y * bm.getHeight() / 14);
+                          int sum = ((p >> 16) & 0xFF) + ((p >> 8) & 0xFF) + (p & 0xFF);
+                          if (sum > 24) return false;
+                      }
+                  }
+                  return true;
+              }
+
+              private void failed(String why) {
+                  result("FAILED: " + why);
+                  toast("Key Shot: " + why);
+              }
+
+              private void upload(final byte[] jpg, final boolean blank, final String why, final String pkg, final String label) {
+                  uploader.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          String base = Sender.base(ShotService.this);
+                          if (base == null) {
+                              failed("no laptop found. Start tv_watch_server.py on the laptop.");
+                              return;
+                          }
+                          HttpURLConnection u = null;
+                          try {
+                              u = (HttpURLConnection) new URL(base + "/shot").openConnection();
+                              u.setRequestMethod("POST");
+                              u.setDoOutput(true);
+                              u.setConnectTimeout(4000);
+                              u.setReadTimeout(15000);
+                              u.setFixedLengthStreamingMode(jpg.length);
+                              u.setRequestProperty("Content-Type", "image/jpeg");
+                              u.setRequestProperty("X-Label", URLEncoder.encode(label, "UTF-8"));
+                              u.setRequestProperty("X-Package", URLEncoder.encode(pkg, "UTF-8"));
+                              u.setRequestProperty("X-Trigger", URLEncoder.encode(why, "UTF-8"));
+                              u.setRequestProperty("X-Blank", blank ? "1" : "0");
+                              OutputStream os = u.getOutputStream();
+                              os.write(jpg);
+                              os.close();
+                              int code = u.getResponseCode();
+                              if (code == 200) {
+                                  String msg = "Screenshot of " + label + " sent (" + (jpg.length / 1024) + " KB)"
+                                          + (blank ? ", but it is black: protected video or blocked capture" : "");
+                                  result(msg);
+                                  toast(msg);
+                              } else {
+                                  failed("the laptop answered " + code);
+                              }
+                          } catch (Exception e) {
+                              failed("could not reach the laptop: " + e);
+                          } finally {
+                              if (u != null) u.disconnect();
+                          }
+                      }
+                  });
+              }
+          }
+          EOF_FILE
+          cat > keyshot/app/src/main/java/com/glaze/keyshot/MainActivity.java <<'EOF_FILE'
+          package com.glaze.keyshot;
+
+          import android.app.Activity;
+          import android.content.ActivityNotFoundException;
+          import android.content.ComponentName;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.text.InputType;
+          import android.view.KeyEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+
+          /** Setup screen. The real work happens in ShotService (screenshots) and KeyService (the remote's key). */
+          public class MainActivity extends Activity {
+              private static final int REQ_CAPTURE = 7;
+
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private TextView status;
+              private TextView keyInfo;
+              private TextView laptop;
+              private TextView diag;
+              private Button consume;
+              private EditText host;
+              private boolean learning = false;
+              private final Runnable learnTimeout = new Runnable() {
+                  @Override
+                  public void run() {
+                      stopLearning("No key reached this app within 10 seconds. The TV handles that button itself, "
+                              + "so an app cannot detect it. The laptop's screenshot button still works.");
+                  }
+              };
+
+              private TextView text(String s, int sp, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(sp);
+                  t.setTextColor(color);
+                  t.setPadding(0, 12, 0, 12);
+                  return t;
+              }
+
+              private Button button(String label, View.OnClickListener l) {
+                  Button b = Ui.style(new Button(this));
+                  b.setText(label);
+                  b.setOnClickListener(l);
+                  return b;
+              }
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(96, 48, 96, 48);
+
+                  root.addView(text("Key Shot", 28, Color.WHITE));
+                  status = text("", 17, Color.WHITE);
+                  root.addView(status);
+
+                  root.addView(button("1. Allow screen capture", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          allowCapture();
+                      }
+                  }));
+
+                  keyInfo = text("", 16, 0xFFBBBBBB);
+                  root.addView(button("2. Learn the Netflix key (then press it on the remote)", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          startLearning();
+                      }
+                  }));
+                  root.addView(keyInfo);
+
+                  consume = button("", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          boolean now = !Sender.prefs(MainActivity.this).getBoolean("consume", true);
+                          Sender.prefs(MainActivity.this).edit().putBoolean("consume", now).apply();
+                          refresh();
+                      }
+                  });
+                  root.addView(consume);
+
+                  root.addView(button("3. Turn on the key detector (Accessibility settings)", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          try {
+                              startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                          } catch (ActivityNotFoundException | SecurityException e) {
+                              Toast.makeText(MainActivity.this, "This TV has no Accessibility settings page, so the remote key "
+                                      + "cannot be detected. Use the screenshot button on the laptop page instead.",
+                                      Toast.LENGTH_LONG).show();
+                          }
+                      }
+                  }));
+
+                  root.addView(button("Test: take a screenshot in 5 seconds (switch to another app first)", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          Toast.makeText(MainActivity.this, "Switch to another app now...", Toast.LENGTH_LONG).show();
+                          handler.postDelayed(new Runnable() {
+                              @Override
+                              public void run() {
+                                  ShotService.trigger(MainActivity.this, "test");
+                              }
+                          }, 5000);
+                      }
+                  }));
+
+                  laptop = text("", 16, Color.WHITE);
+                  root.addView(laptop);
+                  root.addView(text("Backup: type the laptop's address only if it is not found automatically", 15, 0xFFBBBBBB));
+                  host = new EditText(this);
+                  host.setSingleLine(true);
+                  host.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+                  host.setHint("e.g. 192.168.1.20");
+                  host.setTextColor(Color.WHITE);
+                  host.setHintTextColor(0xFF777777);
+                  host.setText(Sender.host(this));
+                  root.addView(host);
+                  root.addView(button("Save address", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          Sender.prefs(MainActivity.this).edit().putString("host", host.getText().toString().trim()).apply();
+                          Toast.makeText(MainActivity.this, "Saved", Toast.LENGTH_SHORT).show();
+                      }
+                  }));
+
+                  diag = text("", 13, 0xFF888888);
+                  root.addView(diag);
+                  root.addView(button("Send this troubleshooting info to the laptop", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          sendDiagnostics();
+                      }
+                  }));
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(Color.BLACK);
+                  scroll.setFillViewport(true);
+                  scroll.addView(root, new ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  setContentView(scroll);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  refresh();
+                  // Keep looking for the laptop while this screen is open.
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          Discovery.remember(MainActivity.this, Discovery.scan());
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  refresh();
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  handler.removeCallbacks(learnTimeout);
+                  super.onDestroy();
+              }
+
+              // ------------------------------------------------------------------ steps
+
+              private void allowCapture() {
+                  MediaProjectionManager m = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                  try {
+                      startActivityForResult(m.createScreenCaptureIntent(), REQ_CAPTURE);
+                  } catch (ActivityNotFoundException | SecurityException e) {
+                      Toast.makeText(this, "This TV has no screen-capture permission screen, so screenshots are not possible.",
+                              Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (request != REQ_CAPTURE) return;
+                  if (result == RESULT_OK && data != null) {
+                      Intent svc = new Intent(this, ShotService.class).putExtra("code", result).putExtra("data", data);
+                      try {
+                          startForegroundService(svc);
+                      } catch (Exception e) {
+                          Toast.makeText(this, "Could not start the background service: " + e, Toast.LENGTH_LONG).show();
+                      }
+                      handler.postDelayed(new Runnable() {
+                          @Override
+                          public void run() {
+                              refresh();
+                          }
+                      }, 800);
+                  } else {
+                      Toast.makeText(this, "Screen capture was not allowed.", Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              private void startLearning() {
+                  learning = true;
+                  keyInfo.setText("Press the Netflix button on the remote now... (BACK cancels)");
+                  handler.postDelayed(learnTimeout, 10000);
+              }
+
+              private void stopLearning(String message) {
+                  learning = false;
+                  handler.removeCallbacks(learnTimeout);
+                  refresh();
+                  keyInfo.setText(message);
+              }
+
+              @Override
+              public boolean dispatchKeyEvent(KeyEvent e) {
+                  if (learning) {
+                      if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
+                          if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                              stopLearning("Cancelled.");
+                          } else {
+                              Sender.prefs(this).edit().putInt("key_code", e.getKeyCode()).putInt("key_scan", e.getScanCode()).apply();
+                              stopLearning("Saved: " + KeyEvent.keyCodeToString(e.getKeyCode())
+                                      + "  (keyCode " + e.getKeyCode() + ", scanCode " + e.getScanCode() + ")");
+                          }
+                      }
+                      return true;
+                  }
+                  return super.dispatchKeyEvent(e);
+              }
+
+              // ------------------------------------------------------------------ status
+
+              private boolean accessibilityOn() {
+                  String enabled = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+                  if (enabled == null) return false;
+                  ComponentName me = new ComponentName(this, KeyService.class);
+                  for (String s : enabled.split(":")) {
+                      if (s.equalsIgnoreCase(me.flattenToString()) || s.equalsIgnoreCase(me.flattenToShortString())) return true;
+                  }
+                  return false;
+              }
+
+              private void refresh() {
+                  status.setText(ShotService.isReady()
+                          ? "Screen capture: READY. Screenshots can be taken from the laptop page."
+                          : "Screen capture: not allowed yet. Do step 1 (needed again after the TV restarts).");
+                  int code = Sender.prefs(this).getInt("key_code", -1);
+                  keyInfo.setText(code < 0 ? "No key learned yet."
+                          : "Key saved: " + KeyEvent.keyCodeToString(code) + "  (keyCode " + code + ", scanCode "
+                          + Sender.prefs(this).getInt("key_scan", -1) + ")");
+                  consume.setText("Block Netflix from opening when you press the key: "
+                          + (Sender.prefs(this).getBoolean("consume", true) ? "ON" : "OFF"));
+                  String base = Sender.base(this);
+                  laptop.setText(base == null ? "No laptop found yet. Start tv_watch_server.py on the laptop."
+                          : "Laptop: " + base);
+                  diag.setText(diagnostics());
+              }
+
+              private String diagnostics() {
+                  long ago = System.currentTimeMillis() - Sender.prefs(this).getLong("last_result_time", 0);
+                  boolean consentScreen;
+                  try {
+                      MediaProjectionManager m = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                      consentScreen = getPackageManager().resolveActivity(m.createScreenCaptureIntent(), 0) != null;
+                  } catch (Exception e) {
+                      consentScreen = false;
+                  }
+                  StringBuilder b = new StringBuilder("--- troubleshooting ---\n");
+                  b.append("Screen-capture permission screen on this TV: ").append(consentScreen ? "found" : "not found").append('\n');
+                  b.append("Screen capture ready: ").append(ShotService.isReady() ? "yes" : "no").append('\n');
+                  b.append("Key detector (Accessibility) on: ").append(accessibilityOn() ? "yes" : "no").append('\n');
+                  int code = Sender.prefs(this).getInt("key_code", -1);
+                  b.append("Learned key: ").append(code < 0 ? "none" : code + " (scan " + Sender.prefs(this).getInt("key_scan", -1) + ")").append('\n');
+                  b.append("Block Netflix from opening: ").append(Sender.prefs(this).getBoolean("consume", true) ? "on" : "off").append('\n');
+                  b.append("Usage access (to label the app): ").append(ShotService.hasUsageAccess(this) ? "yes" : "no").append('\n');
+                  b.append("Laptop: ").append(Sender.base(this)).append('\n');
+                  b.append("Last result: ").append(Sender.prefs(this).getString("last_result", "none"))
+                          .append(Sender.prefs(this).getLong("last_result_time", 0) == 0 ? "" : " (" + ago / 1000 + " s ago)").append('\n');
+                  b.append("Android ").append(Build.VERSION.RELEASE).append(", ").append(Build.MODEL);
+                  return b.toString();
+              }
+
+              private void sendDiagnostics() {
+                  final String text = diagnostics();
+                  final String base = Sender.base(this);
+                  if (base == null) {
+                      Toast.makeText(this, "No laptop found yet.", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          String message;
+                          HttpURLConnection u = null;
+                          try {
+                              byte[] body = text.getBytes("UTF-8");
+                              u = (HttpURLConnection) new URL(base + "/diag").openConnection();
+                              u.setRequestMethod("POST");
+                              u.setDoOutput(true);
+                              u.setConnectTimeout(4000);
+                              u.setReadTimeout(8000);
+                              u.setFixedLengthStreamingMode(body.length);
+                              OutputStream os = u.getOutputStream();
+                              os.write(body);
+                              os.close();
+                              message = u.getResponseCode() == 200 ? "Sent. It appears in the browser on the laptop."
+                                      : "The laptop answered " + u.getResponseCode();
+                          } catch (Exception e) {
+                              message = "Could not reach the laptop: " + e;
+                          } finally {
+                              if (u != null) u.disconnect();
+                          }
+                          final String shown = message;
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  Toast.makeText(MainActivity.this, shown, Toast.LENGTH_LONG).show();
+                              }
+                          });
+                      }
+                  }).start();
+              }
+          }
+          EOF_FILE
+
+      - name: Build Key Shot APK
+        working-directory: keyshot
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+          ./gradlew assembleRelease --console=plain
+
       - name: Create laptop server script
         run: |
           cat > tv_watch_server.py <<'EOF_FILE'
@@ -2053,6 +3251,7 @@ jobs:
 
           Run:   python3 tv_watch_server.py        (Windows: py tv_watch_server.py)
           Open:  http://localhost:8000
+          Screenshots from the TV are also saved in the "shots" folder next to this file.
           Needs only Python 3. If the TV's messages do not arrive, allow Python through the firewall for
           UDP port 47474 (Windows asks the first time: tick "Private networks").
           """
@@ -2063,12 +3262,18 @@ jobs:
           import socket
           import threading
           import time
+          from urllib.parse import unquote
           from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
           UDP_PORT = 47474
           HTTP_PORT = 8000
           MAX_HISTORY = 500
 
+          SHOTS_DIR = os.environ.get("SHOTS_DIR", "shots")
+          shots = []              # screenshots sent by the TV (newest last), each with its JPEG bytes
+          shot_counter = [0]
+          commands = queue.Queue()  # "take a screenshot" requests waiting for the TV to pick them up
+          last_poll = [0.0]       # when the TV last asked for a command
           state = {"hover": None} # the app currently highlighted in the TV app list
           icons = {}              # package name -> PNG bytes sent by the TV
           history = []            # newest last
@@ -2176,6 +3381,13 @@ jobs:
             <div class="row"><button id="copy">Copy package name</button><span id="nowtype"></span>
               <span class="status"><span class="dot" id="dot"></span><span id="st">connecting</span></span></div>
           </div>
+          <div class="now" id="shotbox">
+            <strong>TV screenshots</strong>
+            <div class="row"><button id="takeshot">Take a screenshot of the TV now</button>
+              <span class="status" id="shotready"></span></div>
+            <div class="status" id="shotst" style="margin-top:8px"></div>
+            <div id="shots" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;margin-top:12px"></div>
+          </div>
           <div class="now" id="hovbox" style="display:none">
             <strong>Highlighted on the TV</strong> <span class="status">(in the app list)</span>
             <div class="nowhead" style="margin-top:12px"><div id="hovicon"></div><div>
@@ -2195,7 +3407,7 @@ jobs:
           </main>
           <script>
           const $=id=>document.getElementById(id);
-          let items=[], lastDiag=null, iconVer={}, hov=null;
+          let items=[], lastDiag=null, iconVer={}, hov=null, shotList=[];
           function fmt(t){return new Date(t*1000).toLocaleTimeString()}
           function icon(e,cls){
             const box=document.createElement('span'); box.style.display='contents';
@@ -2205,6 +3417,22 @@ jobs:
             box.appendChild(ph); return box;
           }
           function badge(e){const b=document.createElement('span');b.className='badge '+(e.system?'system':'user');b.textContent=e.system?'System':'User';return b}
+          function renderShots(){
+            const g=$('shots'); g.textContent='';
+            for(const s of shotList.slice().reverse()){
+              const f=document.createElement('figure'); f.style.margin='0';
+              const a=document.createElement('a'); a.href='/shot/'+s.id; a.target='_blank';
+              const im=new Image(); im.alt=''; im.src='/shot/'+s.id; im.style.cssText='width:100%;border-radius:8px;display:block;background:#000';
+              a.appendChild(im); f.appendChild(a);
+              const c=document.createElement('figcaption'); c.style.cssText='font-size:13px;color:var(--mut);margin-top:4px;word-break:break-word';
+              c.textContent=(s.label||s.package||'unknown app')+' · '+s.trigger+' · '+fmt(s.time)+(s.blank?' · BLACK IMAGE: protected video or blocked capture':'')+' · ';
+              const dl=document.createElement('a'); dl.href='/shot/'+s.id+'?dl=1'; dl.textContent='download'; c.appendChild(dl);
+              f.appendChild(c); g.appendChild(f);
+            }
+          }
+          function checkTv(){
+            fetch('/status').then(r=>r.json()).then(j=>{$('shotready').textContent=j.tv_polling?'● TV ready':'○ TV not listening'}).catch(()=>{});
+          }
           function renderHover(){
             if(!hov)return;
             $('hovbox').style.display='block';
@@ -2236,11 +3464,20 @@ jobs:
             renderHover();
           }
           function add(e){
+            if(e.kind==='shot'){shotList.push(e);renderShots();$('shotst').textContent='Screenshot received.';return}
             if(e.kind==='hover'){hov=e;renderHover();return}
             if(e.kind==='icon'){iconVer[e.package]=Date.now();render();return}
             items.push(e);render()
           }
           $('copy').onclick=()=>{const p=$('pkg').textContent;navigator.clipboard&&navigator.clipboard.writeText(p)};
+          $('takeshot').onclick=()=>{
+            $('shotst').textContent='Asking the TV...'; checkTv();
+            fetch('/command',{method:'POST'}).then(r=>r.json()).then(j=>{
+              $('shotst').textContent=j.tv_polling?'Asked the TV. The picture appears here in a moment.':'The TV is not listening. Open Key Shot on the TV and allow screen capture.';
+            }).catch(()=>{$('shotst').textContent='Could not reach the server.'});
+          };
+          fetch('/shots').then(r=>r.json()).then(l=>{shotList=l;renderShots()}).catch(()=>{});
+          checkTv(); setInterval(checkTv,4000);
           $('copyhov').onclick=()=>{navigator.clipboard&&hov&&navigator.clipboard.writeText(hov.package)};
           $('copydiag').onclick=()=>{navigator.clipboard&&lastDiag&&navigator.clipboard.writeText(lastDiag.text)};
           $('copyall').onclick=()=>{const u=[...new Set(items.filter(e=>e.kind!=='diag').map(e=>e.package))].join('\n');navigator.clipboard&&navigator.clipboard.writeText(u)};
@@ -2262,6 +3499,65 @@ jobs:
 
               def log_message(self, *a):
                   pass
+
+              def _json(self, code, obj):
+                  body = json.dumps(obj).encode()
+                  self.send_response(code)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+
+              def _body(self, limit):
+                  n = int(self.headers.get("Content-Length") or 0)
+                  return self.rfile.read(n) if 0 < n <= limit else b""
+
+              def do_POST(self):
+                  if self.path == "/shot":
+                      body = self._body(25 * 1024 * 1024)
+                      if not body:
+                          self.send_error(400)
+                          return
+                      shot_counter[0] += 1
+                      shot = {
+                          "id": shot_counter[0],
+                          "label": unquote(self.headers.get("X-Label", "")),
+                          "package": unquote(self.headers.get("X-Package", "")),
+                          "trigger": unquote(self.headers.get("X-Trigger", "")),
+                          "blank": self.headers.get("X-Blank") == "1",
+                          "time": time.time(),
+                          "bytes": len(body),
+                          "jpg": body,
+                      }
+                      shots.append(shot)
+                      del shots[:-30]
+                      try:
+                          os.makedirs(SHOTS_DIR, exist_ok=True)
+                          name = "%s-%d.jpg" % (time.strftime("%Y%m%d-%H%M%S"), shot["id"])
+                          with open(os.path.join(SHOTS_DIR, name), "wb") as f:
+                              f.write(body)
+                      except OSError:
+                          pass
+                      meta = {k: v for k, v in shot.items() if k != "jpg"}
+                      meta["kind"] = "shot"
+                      print(time.strftime("%H:%M:%S"), "screenshot:", shot["label"], "|", shot["package"], "|",
+                            shot["trigger"], "|", len(body) // 1024, "KB", "(black)" if shot["blank"] else "", flush=True)
+                      broadcast(meta)
+                      self._json(200, {"ok": True})
+                  elif self.path == "/command":
+                      self._body(1024)
+                      ready = time.time() - last_poll[0] < 40
+                      if ready:
+                          commands.put("shot")
+                      self._json(200, {"tv_polling": ready})
+                  elif self.path == "/diag":
+                      text = self._body(65536).decode("utf-8", "replace")
+                      event = {"kind": "diag", "text": text, "time": time.time(), "from": self.client_address[0]}
+                      print("\n--- TV troubleshooting info (from %s) ---\n%s\n" % (self.client_address[0], text), flush=True)
+                      publish(event)
+                      self._json(200, {"ok": True})
+                  else:
+                      self.send_error(404)
 
               def do_GET(self):
                   if self.path in ("/", "/index.html"):
@@ -2299,8 +3595,36 @@ jobs:
                           with lock:
                               if q in clients:
                                   clients.remove(q)
+                  elif self.path.startswith("/shot/"):
+                      sid = unquote(self.path[len("/shot/"):].split("?")[0])
+                      shot = next((x for x in shots if str(x["id"]) == sid), None)
+                      if shot is None:
+                          self.send_error(404)
+                          return
+                      self.send_response(200)
+                      self.send_header("Content-Type", "image/jpeg")
+                      self.send_header("Content-Length", str(len(shot["jpg"])))
+                      if "dl=1" in self.path:
+                          self.send_header("Content-Disposition", 'attachment; filename="tv-%s.jpg"' % sid)
+                      self.end_headers()
+                      self.wfile.write(shot["jpg"])
+                  elif self.path == "/shots":
+                      self._json(200, [{k: v for k, v in x.items() if k != "jpg"} for x in shots])
+                  elif self.path == "/status":
+                      self._json(200, {"tv_polling": time.time() - last_poll[0] < 40})
+                  elif self.path == "/command":
+                      # The TV waits here (up to 25 s) for the "take a screenshot" button on the web page.
+                      last_poll[0] = time.time()
+                      try:
+                          cmd = commands.get(timeout=25)
+                      except queue.Empty:
+                          self.send_response(204)
+                          self.send_header("Content-Length", "0")
+                          self.end_headers()
+                          return
+                      last_poll[0] = time.time()
+                      self._json(200, {"cmd": cmd})
                   elif self.path.startswith("/icon/"):
-                      from urllib.parse import unquote
                       png = icons.get(unquote(self.path[len("/icon/"):].split("?")[0]))
                       if png is None:
                           self.send_error(404)
@@ -2357,6 +3681,7 @@ jobs:
           cp src/launcher/app/build/outputs/apk/release/app-release.apk cleanyourtv-launcher.apk
           cp lister/app/build/outputs/apk/release/app-release.apk app-list.apk
           cp watcher/app/build/outputs/apk/release/app-release.apk app-watch.apk
+          cp keyshot/app/build/outputs/apk/release/app-release.apk key-shot.apk
           ls -l *.apk
 
       - uses: actions/upload-artifact@v4
@@ -2366,6 +3691,7 @@ jobs:
             cleanyourtv-launcher.apk
             app-list.apk
             app-watch.apk
+            key-shot.apk
             tv_watch_server.py
 
       - name: Publish to a release (easy to download on the TV)
@@ -2377,4 +3703,5 @@ jobs:
             cleanyourtv-launcher.apk
             app-list.apk
             app-watch.apk
+            key-shot.apk
             tv_watch_server.py
