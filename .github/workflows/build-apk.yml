@@ -263,6 +263,9 @@ jobs:
 
               static void report(Context c, String pkg) {
               }
+
+              static void highlight(Context c, String pkg) {
+              }
           }
           EOF_FILE
           cat > lister/app/src/main/java/com/glaze/applist/AppListActivity.java <<'EOF_FILE'
@@ -275,10 +278,14 @@ jobs:
           import android.content.pm.PackageManager;
           import android.graphics.Color;
           import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
           import android.net.Uri;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.provider.Settings;
           import android.view.Gravity;
+          import android.view.MotionEvent;
           import android.view.View;
           import android.view.ViewGroup;
           import android.widget.Button;
@@ -311,6 +318,9 @@ jobs:
               private final List<Row> all = new ArrayList<>();
               private final ExecutorService iconLoader = Executors.newSingleThreadExecutor();
               private final Button[] tabs = new Button[3];
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private Runnable pendingHighlight;
+              private String lastHighlighted = "";
               private int generation = 0;
               private int mode = ALL;
               private LinearLayout list;
@@ -377,6 +387,7 @@ jobs:
 
               @Override
               protected void onDestroy() {
+                  if (pendingHighlight != null) handler.removeCallbacks(pendingHighlight);
                   generation++;
                   iconLoader.shutdownNow();
                   super.onDestroy();
@@ -476,7 +487,7 @@ jobs:
                   LinearLayout row = new LinearLayout(this);
                   row.setOrientation(LinearLayout.HORIZONTAL);
                   row.setGravity(Gravity.CENTER_VERTICAL);
-                  row.setPadding(0, dp(4), 0, dp(4));
+                  row.setPadding(dp(8), dp(4), dp(8), dp(4));
 
                   final ImageView icon = new ImageView(this);
                   icon.setBackgroundColor(0xFF222222);
@@ -538,6 +549,7 @@ jobs:
                   row.addView(info);
 
                   list.addView(row);
+                  track(row, r, row, launch, uninstall, info);
 
                   iconLoader.execute(new Runnable() {
                       @Override
@@ -556,6 +568,64 @@ jobs:
                           }
                       }
                   });
+              }
+
+              /** Highlights the whole row while the remote's focus or the mouse is on any part of it, and tells the laptop. */
+              private void track(final LinearLayout row, final Row r, View... views) {
+                  final int[] focused = {0};
+                  final boolean[] hovered = {false};
+                  final Runnable update = new Runnable() {
+                      @Override
+                      public void run() {
+                          boolean on = focused[0] > 0 || hovered[0];
+                          if (on) {
+                              GradientDrawable g = new GradientDrawable();
+                              g.setColor(0xFF14231D);
+                              g.setCornerRadius(dp(10));
+                              g.setStroke(dp(2), 0xFF2E7D5B);
+                              row.setBackground(g);
+                              scheduleHighlight(r);
+                          } else {
+                              row.setBackground(null);
+                          }
+                      }
+                  };
+                  for (View v : views) {
+                      v.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+                          @Override
+                          public void onFocusChange(View view, boolean has) {
+                              focused[0] = Math.max(0, focused[0] + (has ? 1 : -1));
+                              update.run();
+                          }
+                      });
+                      v.setOnHoverListener(new View.OnHoverListener() {
+                          @Override
+                          public boolean onHover(View view, MotionEvent e) {
+                              if (e.getAction() == MotionEvent.ACTION_HOVER_ENTER) {
+                                  hovered[0] = true;
+                                  update.run();
+                              } else if (e.getAction() == MotionEvent.ACTION_HOVER_EXIT) {
+                                  hovered[0] = false;
+                                  update.run();
+                              }
+                              return false;
+                          }
+                      });
+                  }
+              }
+
+              /** Waits a moment so scrolling quickly past rows does not flood the laptop, and skips repeats. */
+              private void scheduleHighlight(final Row r) {
+                  if (r.pkg.equals(lastHighlighted)) return;
+                  if (pendingHighlight != null) handler.removeCallbacks(pendingHighlight);
+                  pendingHighlight = new Runnable() {
+                      @Override
+                      public void run() {
+                          lastHighlighted = r.pkg;
+                          Reporter.highlight(AppListActivity.this, r.pkg);
+                      }
+                  };
+                  handler.postDelayed(pendingHighlight, 250);
               }
 
               private void open(Row r) {
@@ -788,6 +858,15 @@ jobs:
                   }
               }
 
+              static void sendHover(Context c, String label, String pkg, boolean system) {
+                  try {
+                      sendJson(c, new JSONObject().put("type", "hover").put("label", label).put("package", pkg)
+                              .put("system", system).toString());
+                  } catch (Exception ignored) {
+                      // nothing to send
+                  }
+              }
+
               static void sendIcon(Context c, String pkg, String pngBase64) {
                   try {
                       sendJson(c, new JSONObject().put("type", "icon").put("package", pkg).put("png", pngBase64).toString());
@@ -894,15 +973,37 @@ jobs:
                   });
                   Sender.prefs(app).edit().putString("last_label", label).putString("last_pkg", pkg).apply();
 
-                  // The icon goes first, so the laptop already has it when the row appears. Sent again every 5 minutes
-                  // so a laptop script that was restarted gets the icons back.
+                  sendIconIfDue(app, pkg, now);
+                  Sender.send(app, label, pkg, system);
+              }
+
+              /** The app list calls this when you highlight an app: tell the laptop which one it is (no toast). */
+              static synchronized void highlight(Context c, String pkg) {
+                  final Context app = c.getApplicationContext();
+                  if (pkg == null || pkg.isEmpty()) return;
+                  String label = pkg;
+                  boolean system = false;
+                  try {
+                      PackageManager pm = app.getPackageManager();
+                      ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                      label = String.valueOf(pm.getApplicationLabel(ai));
+                      system = (ai.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+                  } catch (Exception ignored) {
+                      // keep the package name as the label
+                  }
+                  sendIconIfDue(app, pkg, System.currentTimeMillis());
+                  Sender.sendHover(app, label, pkg, system);
+              }
+
+              /** The icon goes first, so the laptop already has it when the row appears. Sent again every 5 minutes
+               *  so a laptop script that was restarted gets the icons back. */
+              private static void sendIconIfDue(Context app, String pkg, long now) {
                   Long sent = ICON_SENT.get(pkg);
                   if (sent == null || now - sent > 5 * 60 * 1000) {
                       ICON_SENT.put(pkg, now);
                       String icon = iconBase64(app, pkg);
                       if (icon != null) Sender.sendIcon(app, pkg, icon);
                   }
-                  Sender.send(app, label, pkg, system);
               }
 
               /** The app's icon as a small PNG, base64 encoded; null if it cannot be drawn or is too big. */
@@ -1310,10 +1411,14 @@ jobs:
           import android.content.pm.PackageManager;
           import android.graphics.Color;
           import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
           import android.net.Uri;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.provider.Settings;
           import android.view.Gravity;
+          import android.view.MotionEvent;
           import android.view.View;
           import android.view.ViewGroup;
           import android.widget.Button;
@@ -1346,6 +1451,9 @@ jobs:
               private final List<Row> all = new ArrayList<>();
               private final ExecutorService iconLoader = Executors.newSingleThreadExecutor();
               private final Button[] tabs = new Button[3];
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private Runnable pendingHighlight;
+              private String lastHighlighted = "";
               private int generation = 0;
               private int mode = ALL;
               private LinearLayout list;
@@ -1412,6 +1520,7 @@ jobs:
 
               @Override
               protected void onDestroy() {
+                  if (pendingHighlight != null) handler.removeCallbacks(pendingHighlight);
                   generation++;
                   iconLoader.shutdownNow();
                   super.onDestroy();
@@ -1511,7 +1620,7 @@ jobs:
                   LinearLayout row = new LinearLayout(this);
                   row.setOrientation(LinearLayout.HORIZONTAL);
                   row.setGravity(Gravity.CENTER_VERTICAL);
-                  row.setPadding(0, dp(4), 0, dp(4));
+                  row.setPadding(dp(8), dp(4), dp(8), dp(4));
 
                   final ImageView icon = new ImageView(this);
                   icon.setBackgroundColor(0xFF222222);
@@ -1573,6 +1682,7 @@ jobs:
                   row.addView(info);
 
                   list.addView(row);
+                  track(row, r, row, launch, uninstall, info);
 
                   iconLoader.execute(new Runnable() {
                       @Override
@@ -1591,6 +1701,64 @@ jobs:
                           }
                       }
                   });
+              }
+
+              /** Highlights the whole row while the remote's focus or the mouse is on any part of it, and tells the laptop. */
+              private void track(final LinearLayout row, final Row r, View... views) {
+                  final int[] focused = {0};
+                  final boolean[] hovered = {false};
+                  final Runnable update = new Runnable() {
+                      @Override
+                      public void run() {
+                          boolean on = focused[0] > 0 || hovered[0];
+                          if (on) {
+                              GradientDrawable g = new GradientDrawable();
+                              g.setColor(0xFF14231D);
+                              g.setCornerRadius(dp(10));
+                              g.setStroke(dp(2), 0xFF2E7D5B);
+                              row.setBackground(g);
+                              scheduleHighlight(r);
+                          } else {
+                              row.setBackground(null);
+                          }
+                      }
+                  };
+                  for (View v : views) {
+                      v.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+                          @Override
+                          public void onFocusChange(View view, boolean has) {
+                              focused[0] = Math.max(0, focused[0] + (has ? 1 : -1));
+                              update.run();
+                          }
+                      });
+                      v.setOnHoverListener(new View.OnHoverListener() {
+                          @Override
+                          public boolean onHover(View view, MotionEvent e) {
+                              if (e.getAction() == MotionEvent.ACTION_HOVER_ENTER) {
+                                  hovered[0] = true;
+                                  update.run();
+                              } else if (e.getAction() == MotionEvent.ACTION_HOVER_EXIT) {
+                                  hovered[0] = false;
+                                  update.run();
+                              }
+                              return false;
+                          }
+                      });
+                  }
+              }
+
+              /** Waits a moment so scrolling quickly past rows does not flood the laptop, and skips repeats. */
+              private void scheduleHighlight(final Row r) {
+                  if (r.pkg.equals(lastHighlighted)) return;
+                  if (pendingHighlight != null) handler.removeCallbacks(pendingHighlight);
+                  pendingHighlight = new Runnable() {
+                      @Override
+                      public void run() {
+                          lastHighlighted = r.pkg;
+                          Reporter.highlight(AppListActivity.this, r.pkg);
+                      }
+                  };
+                  handler.postDelayed(pendingHighlight, 250);
               }
 
               private void open(Row r) {
@@ -1901,6 +2069,7 @@ jobs:
           HTTP_PORT = 8000
           MAX_HISTORY = 500
 
+          state = {"hover": None} # the app currently highlighted in the TV app list
           icons = {}              # package name -> PNG bytes sent by the TV
           history = []            # newest last
           clients = []            # one queue per open browser tab
@@ -1942,6 +2111,13 @@ jobs:
                           if pkg and png.startswith(b"\x89PNG"):
                               icons[pkg] = png
                               broadcast({"kind": "icon", "package": pkg})
+                          continue
+                      if msg.get("type") == "hover":
+                          event = {"kind": "hover", "label": str(msg.get("label", "")), "package": str(msg.get("package", "")),
+                                   "system": bool(msg.get("system", False)), "time": time.time()}
+                          state["hover"] = event
+                          print(time.strftime("%H:%M:%S"), "highlighted:", event["label"], "|", event["package"], flush=True)
+                          broadcast(event)
                           continue
                       if msg.get("type") == "diag":
                           event = {"kind": "diag", "text": str(msg.get("text", "")), "time": time.time(), "from": addr[0]}
@@ -2000,6 +2176,13 @@ jobs:
             <div class="row"><button id="copy">Copy package name</button><span id="nowtype"></span>
               <span class="status"><span class="dot" id="dot"></span><span id="st">connecting</span></span></div>
           </div>
+          <div class="now" id="hovbox" style="display:none">
+            <strong>Highlighted on the TV</strong> <span class="status">(in the app list)</span>
+            <div class="nowhead" style="margin-top:12px"><div id="hovicon"></div><div>
+              <div class="name" id="hovname" style="font-size:clamp(22px,5vw,34px)"></div>
+              <div class="pkg" id="hovpkg"></div></div></div>
+            <div class="row"><button id="copyhov">Copy package name</button><span id="hovtype"></span></div>
+          </div>
           <div class="now" id="diagbox" style="display:none">
             <strong>TV troubleshooting info</strong> <span class="status" id="diagtime"></span>
             <pre id="diagtext" style="white-space:pre-wrap;font:14px ui-monospace,Menlo,Consolas,monospace;margin:12px 0 0"></pre>
@@ -2012,7 +2195,7 @@ jobs:
           </main>
           <script>
           const $=id=>document.getElementById(id);
-          let items=[], lastDiag=null, iconVer={};
+          let items=[], lastDiag=null, iconVer={}, hov=null;
           function fmt(t){return new Date(t*1000).toLocaleTimeString()}
           function icon(e,cls){
             const box=document.createElement('span'); box.style.display='contents';
@@ -2022,6 +2205,13 @@ jobs:
             box.appendChild(ph); return box;
           }
           function badge(e){const b=document.createElement('span');b.className='badge '+(e.system?'system':'user');b.textContent=e.system?'System':'User';return b}
+          function renderHover(){
+            if(!hov)return;
+            $('hovbox').style.display='block';
+            $('hovname').textContent=hov.label||hov.package; $('hovpkg').textContent=hov.package;
+            $('hovicon').textContent=''; $('hovicon').appendChild(icon(hov));
+            $('hovtype').textContent=''; $('hovtype').appendChild(badge(hov));
+          }
           function showDiag(e){lastDiag=e;$('diagbox').style.display='block';$('diagtext').textContent=e.text;$('diagtime').textContent=fmt(e.time)}
           function render(){
             const d=items.filter(e=>e.kind==='diag'); if(d.length)showDiag(d[d.length-1]);
@@ -2043,12 +2233,15 @@ jobs:
               $('name').textContent=last.label||last.package; $('pkg').textContent=last.package;
               $('nowicon').appendChild(icon(last)); $('nowtype').appendChild(badge(last));
             }
+            renderHover();
           }
           function add(e){
+            if(e.kind==='hover'){hov=e;renderHover();return}
             if(e.kind==='icon'){iconVer[e.package]=Date.now();render();return}
             items.push(e);render()
           }
           $('copy').onclick=()=>{const p=$('pkg').textContent;navigator.clipboard&&navigator.clipboard.writeText(p)};
+          $('copyhov').onclick=()=>{navigator.clipboard&&hov&&navigator.clipboard.writeText(hov.package)};
           $('copydiag').onclick=()=>{navigator.clipboard&&lastDiag&&navigator.clipboard.writeText(lastDiag.text)};
           $('copyall').onclick=()=>{const u=[...new Set(items.filter(e=>e.kind!=='diag').map(e=>e.package))].join('\n');navigator.clipboard&&navigator.clipboard.writeText(u)};
           $('clear').onclick=()=>{items=[];$('name').textContent='Waiting for the TV…';$('pkg').textContent='Open an app on the TV.';render()};
@@ -2090,6 +2283,8 @@ jobs:
                           snapshot = list(history)
                       try:
                           self.wfile.write(("event: hist\ndata: %s\n\n" % json.dumps(snapshot)).encode())
+                          if state["hover"]:
+                              self.wfile.write(("data: %s\n\n" % json.dumps(state["hover"])).encode())
                           self.wfile.flush()
                           while True:
                               try:
