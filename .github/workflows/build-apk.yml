@@ -4,7 +4,7 @@ name: Build Glaze TV launcher + App List + App Watch APKs
 # Then: Actions tab -> "Build Glaze TV launcher + App List + App Watch APKs" -> Run workflow.
 # Three APKs and one laptop script come out (Artifacts, and the repo's Releases page):
 #   cleanyourtv-launcher.apk  the Apple TV-style home screen (Netflix + Chrome in the dock, working Inputs button)
-#   app-list.apk              lists every installed app with its package name; OK on a row opens its Disable page
+#   app-list.apk              every installed app with tabs (All/User/System) and Launch, Uninstall and Info buttons
 #   app-watch.apk             pops up the name + package of each app you open and sends it to your laptop
 #   tv_watch_server.py        run on the laptop (python3 tv_watch_server.py), then open http://localhost:8000
 
@@ -138,8 +138,8 @@ jobs:
                   applicationId 'com.glaze.applist'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '2.0'
               }
 
               buildTypes {
@@ -172,6 +172,8 @@ jobs:
               <!-- Needed to see every installed app on Android 11+. Not distributed through Google Play. -->
               <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
                   tools:ignore="QueryAllPackagesPermission" />
+              <!-- Lets the app ask Android to uninstall an app (Android still asks you to confirm). -->
+              <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 
               <application
                   android:label="App List"
@@ -179,7 +181,7 @@ jobs:
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
                   android:allowBackup="false">
                   <activity
-                      android:name=".MainActivity"
+                      android:name=".AppListActivity"
                       android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
@@ -190,7 +192,80 @@ jobs:
               </application>
           </manifest>
           EOF_FILE
-          cat > lister/app/src/main/java/com/glaze/applist/MainActivity.java <<'EOF_FILE'
+          cat > lister/app/src/main/java/com/glaze/applist/Ui.java <<'EOF_FILE'
+          package com.glaze.applist;
+
+          import android.content.Context;
+          import android.content.res.ColorStateList;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.InsetDrawable;
+          import android.graphics.drawable.StateListDrawable;
+          import android.widget.Button;
+
+          /** Button look shared by every screen: a darker fill with a bright outline when focused or hovered. */
+          final class Ui {
+              static final int ACCENT = 0xFF3DDC97;
+
+              private Ui() {}
+
+              static int dp(Context c, int v) {
+                  return (int) (v * c.getResources().getDisplayMetrics().density);
+              }
+
+              private static GradientDrawable shape(Context c, int fill, int stroke) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(fill);
+                  g.setCornerRadius(dp(c, 8));
+                  if (stroke != 0) g.setStroke(dp(c, 3), stroke);
+                  return g;
+              }
+
+              private static Drawable background(Context c) {
+                  StateListDrawable s = new StateListDrawable();
+                  // Focused (remote) or hovered (mouse) or pressed: darker than the normal button, with an outline so it
+                  // still stands out on the black screen.
+                  Drawable dark = shape(c, 0xFF0A0C0E, ACCENT);
+                  s.addState(new int[]{android.R.attr.state_focused}, dark);
+                  s.addState(new int[]{android.R.attr.state_hovered}, shape(c, 0xFF0A0C0E, ACCENT));
+                  s.addState(new int[]{android.R.attr.state_pressed}, shape(c, 0xFF050607, ACCENT));
+                  s.addState(new int[]{android.R.attr.state_selected}, shape(c, 0xFF0F5E45, 0));
+                  s.addState(new int[]{-android.R.attr.state_enabled}, shape(c, 0xFF1E2226, 0));
+                  s.addState(new int[]{}, shape(c, 0xFF3A4047, 0));
+                  // A little space above and below, so stacked buttons do not touch.
+                  return new InsetDrawable(s, 0, dp(c, 3), 0, dp(c, 3));
+              }
+
+              static Button style(Button b) {
+                  Context c = b.getContext();
+                  b.setAllCaps(false);
+                  b.setBackground(background(c));
+                  b.setStateListAnimator(null);
+                  b.setTextColor(new ColorStateList(
+                          new int[][]{{-android.R.attr.state_enabled}, {}},
+                          new int[]{0xFF7C848C, 0xFFFFFFFF}));
+                  b.setMinHeight(dp(c, 48));
+                  b.setMinimumHeight(dp(c, 48));
+                  b.setPadding(dp(c, 16), dp(c, 6), dp(c, 16), dp(c, 6));
+                  b.setFocusable(true);
+                  return b;
+              }
+          }
+          EOF_FILE
+          cat > lister/app/src/main/java/com/glaze/applist/Reporter.java <<'EOF_FILE'
+          package com.glaze.applist;
+
+          import android.content.Context;
+
+          /** The standalone App List does not report to a laptop; this keeps the shared list screen compiling. */
+          final class Reporter {
+              private Reporter() {}
+
+              static void report(Context c, String pkg) {
+              }
+          }
+          EOF_FILE
+          cat > lister/app/src/main/java/com/glaze/applist/AppListActivity.java <<'EOF_FILE'
           package com.glaze.applist;
 
           import android.app.Activity;
@@ -199,162 +274,314 @@ jobs:
           import android.content.pm.ApplicationInfo;
           import android.content.pm.PackageManager;
           import android.graphics.Color;
-          import android.graphics.drawable.ColorDrawable;
+          import android.graphics.drawable.Drawable;
           import android.net.Uri;
           import android.os.Bundle;
           import android.provider.Settings;
+          import android.view.Gravity;
           import android.view.View;
           import android.view.ViewGroup;
-          import android.widget.ArrayAdapter;
           import android.widget.Button;
+          import android.widget.ImageView;
           import android.widget.LinearLayout;
-          import android.widget.ListView;
+          import android.widget.ScrollView;
           import android.widget.TextView;
           import android.widget.Toast;
 
           import java.util.ArrayList;
           import java.util.Collections;
+          import java.util.Comparator;
           import java.util.List;
-          import java.util.Locale;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
 
-          /** Lists every installed app with its package name. OK on a row opens that app's App info page. */
-          public class MainActivity extends Activity {
+          /** Every app installed on the TV. Tabs: All / User / System. Each app has Launch, Uninstall and Info buttons. */
+          public class AppListActivity extends Activity {
               private static final int ALL = 0, USER = 1, SYSTEM = 2;
 
-              private static class Row {
+              private static final class Row {
                   String pkg = "";
                   String label = "";
-                  boolean system;
+                  boolean system;      // came with the TV (even if updated since)
+                  boolean pureSystem;  // came with the TV and was never updated: cannot be uninstalled
                   boolean disabled;
-                  boolean launchable;
-
-                  String text() {
-                      StringBuilder b = new StringBuilder(pkg);
-                      b.append("   (").append(label).append(")");
-                      b.append(system ? "  [system]" : "  [user]");
-                      if (disabled) b.append("  [DISABLED]");
-                      if (!launchable) b.append("  [no icon]");
-                      return b.toString();
-                  }
+                  Intent launch;
               }
 
               private final List<Row> all = new ArrayList<>();
-              private final List<Row> shown = new ArrayList<>();
-              private final List<String> lines = new ArrayList<>();
+              private final ExecutorService iconLoader = Executors.newSingleThreadExecutor();
+              private final Button[] tabs = new Button[3];
+              private int generation = 0;
               private int mode = ALL;
-              private Button filter;
-              private ListView list;
-              private ArrayAdapter<String> adapter;
+              private LinearLayout list;
+              private ScrollView scroll;
+              private TextView loading;
+
+              private int dp(int v) {
+                  return Ui.dp(this, v);
+              }
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
-
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setBackgroundColor(Color.BLACK);
-                  root.setPadding(48, 32, 48, 16);
+                  root.setPadding(dp(32), dp(16), dp(32), dp(8));
 
-                  filter = new Button(this);
-                  filter.setAllCaps(false);
-                  filter.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          mode = (mode + 1) % 3;
-                          refreshView();
-                      }
-                  });
-
-                  adapter = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, lines) {
-                      @Override
-                      public View getView(int position, View convertView, ViewGroup parent) {
-                          TextView t = (TextView) super.getView(position, convertView, parent);
-                          t.setTextColor(Color.WHITE);
-                          t.setTextSize(17);
-                          t.setSingleLine(true);
-                          t.setMinHeight(0);
-                          t.setPadding(24, 10, 24, 10);
-                          return t;
-                      }
-                  };
-
-                  list = new ListView(this);
-                  list.setAdapter(adapter);
-                  list.setSelector(new ColorDrawable(0x55FFFFFF));
-                  list.setDivider(new ColorDrawable(0x22FFFFFF));
-                  list.setDividerHeight(1);
-                  list.setOnItemClickListener(new android.widget.AdapterView.OnItemClickListener() {
-                      @Override
-                      public void onItemClick(android.widget.AdapterView<?> parent, View view, int position, long id) {
-                          if (position < 0 || position >= shown.size()) return;
-                          openAppInfo(shown.get(position).pkg);
-                      }
-                  });
-
-                  root.addView(filter, new LinearLayout.LayoutParams(
+                  LinearLayout tabBar = new LinearLayout(this);
+                  tabBar.setOrientation(LinearLayout.HORIZONTAL);
+                  String[] names = {"All", "User", "System"};
+                  for (int i = 0; i < 3; i++) {
+                      final int which = i;
+                      Button t = Ui.style(new Button(this));
+                      t.setText(names[i]);
+                      t.setOnClickListener(new View.OnClickListener() {
+                          @Override
+                          public void onClick(View v) {
+                              mode = which;
+                              render();
+                          }
+                      });
+                      tabs[i] = t;
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                      lp.rightMargin = dp(8);
+                      tabBar.addView(t, lp);
+                  }
+                  root.addView(tabBar, new LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-                  root.addView(list, new LinearLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  loading = new TextView(this);
+                  loading.setText("Loading apps...");
+                  loading.setTextColor(0xFFBBBBBB);
+                  loading.setTextSize(16);
+                  loading.setPadding(0, dp(12), 0, dp(12));
+                  root.addView(loading);
+
+                  list = new LinearLayout(this);
+                  list.setOrientation(LinearLayout.VERTICAL);
+                  scroll = new ScrollView(this);
+                  scroll.addView(list, new ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
                   setContentView(root);
+                  tabs[0].requestFocus();
               }
 
               @Override
               protected void onResume() {
                   super.onResume();
-                  int pos = list.getFirstVisiblePosition();
+                  // Coming back from an uninstall screen: read the list again so removed apps disappear.
                   load();
-                  refreshView();
-                  if (pos > 0 && pos < lines.size()) list.setSelection(pos);
-                  list.requestFocus();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  generation++;
+                  iconLoader.shutdownNow();
+                  super.onDestroy();
               }
 
               private void load() {
-                  PackageManager pm = getPackageManager();
-                  all.clear();
-                  List<ApplicationInfo> apps = pm.getInstalledApplications(PackageManager.MATCH_DISABLED_COMPONENTS);
-                  for (ApplicationInfo ai : apps) {
-                      Row r = new Row();
-                      r.pkg = ai.packageName;
-                      CharSequence l = pm.getApplicationLabel(ai);
-                      r.label = l == null ? "" : l.toString();
-                      r.system = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                      r.disabled = !ai.enabled;
-                      r.launchable = pm.getLaunchIntentForPackage(ai.packageName) != null
-                              || pm.getLeanbackLaunchIntentForPackage(ai.packageName) != null;
-                      all.add(r);
-                  }
-                  // Apps with an icon first (the ones you recognise), then background services, each by package name.
-                  Collections.sort(all, new java.util.Comparator<Row>() {
+                  new Thread(new Runnable() {
                       @Override
-                      public int compare(Row a, Row b) {
-                          if (a.launchable != b.launchable) return a.launchable ? -1 : 1;
-                          return a.pkg.compareToIgnoreCase(b.pkg);
+                      public void run() {
+                          PackageManager pm = getPackageManager();
+                          final List<Row> rows = new ArrayList<>();
+                          for (ApplicationInfo ai : pm.getInstalledApplications(PackageManager.MATCH_DISABLED_COMPONENTS)) {
+                              Row r = new Row();
+                              r.pkg = ai.packageName;
+                              CharSequence l = pm.getApplicationLabel(ai);
+                              r.label = l == null ? ai.packageName : l.toString();
+                              boolean updated = (ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0;
+                              boolean sys = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                              r.system = sys || updated;
+                              r.pureSystem = sys && !updated;
+                              r.disabled = !ai.enabled;
+                              Intent i = pm.getLeanbackLaunchIntentForPackage(ai.packageName);
+                              if (i == null) i = pm.getLaunchIntentForPackage(ai.packageName);
+                              r.launch = i;
+                              rows.add(r);
+                          }
+                          // Apps you can open first, then by name.
+                          Collections.sort(rows, new Comparator<Row>() {
+                              @Override
+                              public int compare(Row a, Row b) {
+                                  boolean la = a.launch != null, lb = b.launch != null;
+                                  if (la != lb) return la ? -1 : 1;
+                                  return a.label.compareToIgnoreCase(b.label);
+                              }
+                          });
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  all.clear();
+                                  all.addAll(rows);
+                                  loading.setVisibility(View.GONE);
+                                  final int y = scroll.getScrollY();
+                                  render();
+                                  scroll.post(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          scroll.scrollTo(0, y);
+                                      }
+                                  });
+                                  if (getCurrentFocus() == null) tabs[mode].requestFocus();
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              private void render() {
+                  final int gen = ++generation;
+                  list.removeAllViews();
+                  int user = 0, system = 0;
+                  for (Row r : all) {
+                      if (r.system) system++;
+                      else user++;
+                  }
+                  tabs[ALL].setText("All (" + all.size() + ")");
+                  tabs[USER].setText("User (" + user + ")");
+                  tabs[SYSTEM].setText("System (" + system + ")");
+                  for (int i = 0; i < 3; i++) tabs[i].setSelected(i == mode);
+
+                  int shown = 0;
+                  for (Row r : all) {
+                      if (mode == USER && r.system) continue;
+                      if (mode == SYSTEM && !r.system) continue;
+                      shown++;
+                      addRow(r, gen);
+                  }
+                  if (shown == 0) {
+                      TextView none = new TextView(this);
+                      none.setText("No apps in this tab.");
+                      none.setTextColor(0xFFBBBBBB);
+                      none.setTextSize(16);
+                      none.setPadding(0, dp(16), 0, 0);
+                      list.addView(none);
+                  }
+              }
+
+              private Button smallButton(String text, int widthDp) {
+                  Button b = Ui.style(new Button(this));
+                  b.setText(text);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(widthDp), ViewGroup.LayoutParams.WRAP_CONTENT);
+                  lp.leftMargin = dp(8);
+                  b.setLayoutParams(lp);
+                  return b;
+              }
+
+              private void addRow(final Row r, final int gen) {
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.setGravity(Gravity.CENTER_VERTICAL);
+                  row.setPadding(0, dp(4), 0, dp(4));
+
+                  final ImageView icon = new ImageView(this);
+                  icon.setBackgroundColor(0xFF222222);
+                  row.addView(icon, new LinearLayout.LayoutParams(dp(48), dp(48)));
+
+                  LinearLayout texts = new LinearLayout(this);
+                  texts.setOrientation(LinearLayout.VERTICAL);
+                  texts.setPadding(dp(16), 0, dp(8), 0);
+                  TextView name = new TextView(this);
+                  name.setText(r.label);
+                  name.setTextColor(Color.WHITE);
+                  name.setTextSize(18);
+                  name.setSingleLine(true);
+                  TextView pkg = new TextView(this);
+                  pkg.setText(r.pkg + "   " + (r.system ? "[system]" : "[user]") + (r.disabled ? "  [DISABLED]" : ""));
+                  pkg.setTextColor(0xFF9AA0A6);
+                  pkg.setTextSize(13);
+                  pkg.setSingleLine(true);
+                  texts.addView(name);
+                  texts.addView(pkg);
+                  row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                  // Launch / start
+                  Button launch = smallButton(r.launch == null ? "No screen" : "Launch", 120);
+                  if (r.launch == null) {
+                      launch.setEnabled(false);
+                  } else {
+                      launch.setOnClickListener(new View.OnClickListener() {
+                          @Override
+                          public void onClick(View v) {
+                              open(r);
+                          }
+                      });
+                  }
+                  row.addView(launch);
+
+                  // Uninstall (apps that came with the TV and were never updated cannot be removed this way)
+                  Button uninstall = smallButton(r.pureSystem ? "System app" : "Uninstall", 130);
+                  if (r.pureSystem) {
+                      uninstall.setEnabled(false);
+                  } else {
+                      uninstall.setOnClickListener(new View.OnClickListener() {
+                          @Override
+                          public void onClick(View v) {
+                              uninstall(r);
+                          }
+                      });
+                  }
+                  row.addView(uninstall);
+
+                  // App info: the page with Disable / Enable / Force stop
+                  Button info = smallButton("Info", 80);
+                  info.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          openInfo(r);
+                      }
+                  });
+                  row.addView(info);
+
+                  list.addView(row);
+
+                  iconLoader.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          if (gen != generation) return;
+                          try {
+                              final Drawable d = getPackageManager().getApplicationIcon(r.pkg);
+                              runOnUiThread(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      if (gen == generation) icon.setImageDrawable(d);
+                                  }
+                              });
+                          } catch (Exception ignored) {
+                              // leave the grey square
+                          }
                       }
                   });
               }
 
-              private void refreshView() {
-                  shown.clear();
-                  lines.clear();
-                  for (Row r : all) {
-                      if (mode == USER && r.system) continue;
-                      if (mode == SYSTEM && !r.system) continue;
-                      shown.add(r);
-                      lines.add(r.text());
+              private void open(Row r) {
+                  try {
+                      startActivity(new Intent(r.launch).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                      // Report it too, so it shows on the laptop even without usage access.
+                      Reporter.report(this, r.pkg);
+                  } catch (ActivityNotFoundException | SecurityException e) {
+                      Toast.makeText(this, "Could not open " + r.label
+                              + (r.disabled ? " (it is disabled)" : ""), Toast.LENGTH_LONG).show();
                   }
-                  String name = mode == ALL ? "ALL apps" : mode == USER ? "USER-installed apps" : "SYSTEM apps";
-                  filter.setText(String.format(Locale.US,
-                          "Showing %s: %d   |   press OK here to change filter   |   OK on a row opens its App info (Disable)",
-                          name, shown.size()));
-                  adapter.notifyDataSetChanged();
               }
 
-              private void openAppInfo(String pkg) {
-                  Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + pkg));
+              private void uninstall(Row r) {
                   try {
-                      startActivity(i);
+                      startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + r.pkg)));
                   } catch (ActivityNotFoundException | SecurityException e) {
-                      Toast.makeText(this, "This TV has no App info page for " + pkg, Toast.LENGTH_LONG).show();
+                      Toast.makeText(this, "This TV has no uninstall screen. Try Info instead.", Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              private void openInfo(Row r) {
+                  try {
+                      startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + r.pkg)));
+                  } catch (ActivityNotFoundException | SecurityException e) {
+                      Toast.makeText(this, "This TV has no App info page for " + r.pkg, Toast.LENGTH_LONG).show();
                   }
               }
           }
@@ -425,6 +652,8 @@ jobs:
               <!-- Lets the app see which app is in front once you turn it on in Usage access. -->
               <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
                   tools:ignore="ProtectedPermissions" />
+              <!-- Lets the app ask Android to uninstall an app (Android still asks you to confirm). -->
+              <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
               <!-- Lets the app turn a package name into the app's display name on Android 11+. -->
               <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
                   tools:ignore="QueryAllPackagesPermission" />
@@ -452,6 +681,10 @@ jobs:
                           <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <activity
+                      android:name=".AppListActivity"
+                      android:exported="false" />
 
                   <service
                       android:name=".MonitorService"
@@ -1007,6 +1240,387 @@ jobs:
               }
           }
           EOF_FILE
+          cat > watcher/app/src/main/java/com/glaze/appwatch/Ui.java <<'EOF_FILE'
+          package com.glaze.appwatch;
+
+          import android.content.Context;
+          import android.content.res.ColorStateList;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.InsetDrawable;
+          import android.graphics.drawable.StateListDrawable;
+          import android.widget.Button;
+
+          /** Button look shared by every screen: a darker fill with a bright outline when focused or hovered. */
+          final class Ui {
+              static final int ACCENT = 0xFF3DDC97;
+
+              private Ui() {}
+
+              static int dp(Context c, int v) {
+                  return (int) (v * c.getResources().getDisplayMetrics().density);
+              }
+
+              private static GradientDrawable shape(Context c, int fill, int stroke) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(fill);
+                  g.setCornerRadius(dp(c, 8));
+                  if (stroke != 0) g.setStroke(dp(c, 3), stroke);
+                  return g;
+              }
+
+              private static Drawable background(Context c) {
+                  StateListDrawable s = new StateListDrawable();
+                  // Focused (remote) or hovered (mouse) or pressed: darker than the normal button, with an outline so it
+                  // still stands out on the black screen.
+                  Drawable dark = shape(c, 0xFF0A0C0E, ACCENT);
+                  s.addState(new int[]{android.R.attr.state_focused}, dark);
+                  s.addState(new int[]{android.R.attr.state_hovered}, shape(c, 0xFF0A0C0E, ACCENT));
+                  s.addState(new int[]{android.R.attr.state_pressed}, shape(c, 0xFF050607, ACCENT));
+                  s.addState(new int[]{android.R.attr.state_selected}, shape(c, 0xFF0F5E45, 0));
+                  s.addState(new int[]{-android.R.attr.state_enabled}, shape(c, 0xFF1E2226, 0));
+                  s.addState(new int[]{}, shape(c, 0xFF3A4047, 0));
+                  // A little space above and below, so stacked buttons do not touch.
+                  return new InsetDrawable(s, 0, dp(c, 3), 0, dp(c, 3));
+              }
+
+              static Button style(Button b) {
+                  Context c = b.getContext();
+                  b.setAllCaps(false);
+                  b.setBackground(background(c));
+                  b.setStateListAnimator(null);
+                  b.setTextColor(new ColorStateList(
+                          new int[][]{{-android.R.attr.state_enabled}, {}},
+                          new int[]{0xFF7C848C, 0xFFFFFFFF}));
+                  b.setMinHeight(dp(c, 48));
+                  b.setMinimumHeight(dp(c, 48));
+                  b.setPadding(dp(c, 16), dp(c, 6), dp(c, 16), dp(c, 6));
+                  b.setFocusable(true);
+                  return b;
+              }
+          }
+          EOF_FILE
+          cat > watcher/app/src/main/java/com/glaze/appwatch/AppListActivity.java <<'EOF_FILE'
+          package com.glaze.appwatch;
+
+          import android.app.Activity;
+          import android.content.ActivityNotFoundException;
+          import android.content.Intent;
+          import android.content.pm.ApplicationInfo;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.graphics.drawable.Drawable;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.Comparator;
+          import java.util.List;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          /** Every app installed on the TV. Tabs: All / User / System. Each app has Launch, Uninstall and Info buttons. */
+          public class AppListActivity extends Activity {
+              private static final int ALL = 0, USER = 1, SYSTEM = 2;
+
+              private static final class Row {
+                  String pkg = "";
+                  String label = "";
+                  boolean system;      // came with the TV (even if updated since)
+                  boolean pureSystem;  // came with the TV and was never updated: cannot be uninstalled
+                  boolean disabled;
+                  Intent launch;
+              }
+
+              private final List<Row> all = new ArrayList<>();
+              private final ExecutorService iconLoader = Executors.newSingleThreadExecutor();
+              private final Button[] tabs = new Button[3];
+              private int generation = 0;
+              private int mode = ALL;
+              private LinearLayout list;
+              private ScrollView scroll;
+              private TextView loading;
+
+              private int dp(int v) {
+                  return Ui.dp(this, v);
+              }
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(Color.BLACK);
+                  root.setPadding(dp(32), dp(16), dp(32), dp(8));
+
+                  LinearLayout tabBar = new LinearLayout(this);
+                  tabBar.setOrientation(LinearLayout.HORIZONTAL);
+                  String[] names = {"All", "User", "System"};
+                  for (int i = 0; i < 3; i++) {
+                      final int which = i;
+                      Button t = Ui.style(new Button(this));
+                      t.setText(names[i]);
+                      t.setOnClickListener(new View.OnClickListener() {
+                          @Override
+                          public void onClick(View v) {
+                              mode = which;
+                              render();
+                          }
+                      });
+                      tabs[i] = t;
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                      lp.rightMargin = dp(8);
+                      tabBar.addView(t, lp);
+                  }
+                  root.addView(tabBar, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  loading = new TextView(this);
+                  loading.setText("Loading apps...");
+                  loading.setTextColor(0xFFBBBBBB);
+                  loading.setTextSize(16);
+                  loading.setPadding(0, dp(12), 0, dp(12));
+                  root.addView(loading);
+
+                  list = new LinearLayout(this);
+                  list.setOrientation(LinearLayout.VERTICAL);
+                  scroll = new ScrollView(this);
+                  scroll.addView(list, new ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                  setContentView(root);
+                  tabs[0].requestFocus();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  // Coming back from an uninstall screen: read the list again so removed apps disappear.
+                  load();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  generation++;
+                  iconLoader.shutdownNow();
+                  super.onDestroy();
+              }
+
+              private void load() {
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          PackageManager pm = getPackageManager();
+                          final List<Row> rows = new ArrayList<>();
+                          for (ApplicationInfo ai : pm.getInstalledApplications(PackageManager.MATCH_DISABLED_COMPONENTS)) {
+                              Row r = new Row();
+                              r.pkg = ai.packageName;
+                              CharSequence l = pm.getApplicationLabel(ai);
+                              r.label = l == null ? ai.packageName : l.toString();
+                              boolean updated = (ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0;
+                              boolean sys = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                              r.system = sys || updated;
+                              r.pureSystem = sys && !updated;
+                              r.disabled = !ai.enabled;
+                              Intent i = pm.getLeanbackLaunchIntentForPackage(ai.packageName);
+                              if (i == null) i = pm.getLaunchIntentForPackage(ai.packageName);
+                              r.launch = i;
+                              rows.add(r);
+                          }
+                          // Apps you can open first, then by name.
+                          Collections.sort(rows, new Comparator<Row>() {
+                              @Override
+                              public int compare(Row a, Row b) {
+                                  boolean la = a.launch != null, lb = b.launch != null;
+                                  if (la != lb) return la ? -1 : 1;
+                                  return a.label.compareToIgnoreCase(b.label);
+                              }
+                          });
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  all.clear();
+                                  all.addAll(rows);
+                                  loading.setVisibility(View.GONE);
+                                  final int y = scroll.getScrollY();
+                                  render();
+                                  scroll.post(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          scroll.scrollTo(0, y);
+                                      }
+                                  });
+                                  if (getCurrentFocus() == null) tabs[mode].requestFocus();
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              private void render() {
+                  final int gen = ++generation;
+                  list.removeAllViews();
+                  int user = 0, system = 0;
+                  for (Row r : all) {
+                      if (r.system) system++;
+                      else user++;
+                  }
+                  tabs[ALL].setText("All (" + all.size() + ")");
+                  tabs[USER].setText("User (" + user + ")");
+                  tabs[SYSTEM].setText("System (" + system + ")");
+                  for (int i = 0; i < 3; i++) tabs[i].setSelected(i == mode);
+
+                  int shown = 0;
+                  for (Row r : all) {
+                      if (mode == USER && r.system) continue;
+                      if (mode == SYSTEM && !r.system) continue;
+                      shown++;
+                      addRow(r, gen);
+                  }
+                  if (shown == 0) {
+                      TextView none = new TextView(this);
+                      none.setText("No apps in this tab.");
+                      none.setTextColor(0xFFBBBBBB);
+                      none.setTextSize(16);
+                      none.setPadding(0, dp(16), 0, 0);
+                      list.addView(none);
+                  }
+              }
+
+              private Button smallButton(String text, int widthDp) {
+                  Button b = Ui.style(new Button(this));
+                  b.setText(text);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(widthDp), ViewGroup.LayoutParams.WRAP_CONTENT);
+                  lp.leftMargin = dp(8);
+                  b.setLayoutParams(lp);
+                  return b;
+              }
+
+              private void addRow(final Row r, final int gen) {
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.setGravity(Gravity.CENTER_VERTICAL);
+                  row.setPadding(0, dp(4), 0, dp(4));
+
+                  final ImageView icon = new ImageView(this);
+                  icon.setBackgroundColor(0xFF222222);
+                  row.addView(icon, new LinearLayout.LayoutParams(dp(48), dp(48)));
+
+                  LinearLayout texts = new LinearLayout(this);
+                  texts.setOrientation(LinearLayout.VERTICAL);
+                  texts.setPadding(dp(16), 0, dp(8), 0);
+                  TextView name = new TextView(this);
+                  name.setText(r.label);
+                  name.setTextColor(Color.WHITE);
+                  name.setTextSize(18);
+                  name.setSingleLine(true);
+                  TextView pkg = new TextView(this);
+                  pkg.setText(r.pkg + "   " + (r.system ? "[system]" : "[user]") + (r.disabled ? "  [DISABLED]" : ""));
+                  pkg.setTextColor(0xFF9AA0A6);
+                  pkg.setTextSize(13);
+                  pkg.setSingleLine(true);
+                  texts.addView(name);
+                  texts.addView(pkg);
+                  row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                  // Launch / start
+                  Button launch = smallButton(r.launch == null ? "No screen" : "Launch", 120);
+                  if (r.launch == null) {
+                      launch.setEnabled(false);
+                  } else {
+                      launch.setOnClickListener(new View.OnClickListener() {
+                          @Override
+                          public void onClick(View v) {
+                              open(r);
+                          }
+                      });
+                  }
+                  row.addView(launch);
+
+                  // Uninstall (apps that came with the TV and were never updated cannot be removed this way)
+                  Button uninstall = smallButton(r.pureSystem ? "System app" : "Uninstall", 130);
+                  if (r.pureSystem) {
+                      uninstall.setEnabled(false);
+                  } else {
+                      uninstall.setOnClickListener(new View.OnClickListener() {
+                          @Override
+                          public void onClick(View v) {
+                              uninstall(r);
+                          }
+                      });
+                  }
+                  row.addView(uninstall);
+
+                  // App info: the page with Disable / Enable / Force stop
+                  Button info = smallButton("Info", 80);
+                  info.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          openInfo(r);
+                      }
+                  });
+                  row.addView(info);
+
+                  list.addView(row);
+
+                  iconLoader.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          if (gen != generation) return;
+                          try {
+                              final Drawable d = getPackageManager().getApplicationIcon(r.pkg);
+                              runOnUiThread(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      if (gen == generation) icon.setImageDrawable(d);
+                                  }
+                              });
+                          } catch (Exception ignored) {
+                              // leave the grey square
+                          }
+                      }
+                  });
+              }
+
+              private void open(Row r) {
+                  try {
+                      startActivity(new Intent(r.launch).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                      // Report it too, so it shows on the laptop even without usage access.
+                      Reporter.report(this, r.pkg);
+                  } catch (ActivityNotFoundException | SecurityException e) {
+                      Toast.makeText(this, "Could not open " + r.label
+                              + (r.disabled ? " (it is disabled)" : ""), Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              private void uninstall(Row r) {
+                  try {
+                      startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + r.pkg)));
+                  } catch (ActivityNotFoundException | SecurityException e) {
+                      Toast.makeText(this, "This TV has no uninstall screen. Try Info instead.", Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              private void openInfo(Row r) {
+                  try {
+                      startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + r.pkg)));
+                  } catch (ActivityNotFoundException | SecurityException e) {
+                      Toast.makeText(this, "This TV has no App info page for " + r.pkg, Toast.LENGTH_LONG).show();
+                  }
+              }
+          }
+          EOF_FILE
           cat > watcher/app/src/main/java/com/glaze/appwatch/MainActivity.java <<'EOF_FILE'
           package com.glaze.appwatch;
 
@@ -1051,8 +1665,7 @@ jobs:
               }
 
               private Button button(String label, View.OnClickListener l) {
-                  Button b = new Button(this);
-                  b.setAllCaps(false);
+                  Button b = Ui.style(new Button(this));
                   b.setText(label);
                   b.setOnClickListener(l);
                   return b;
@@ -1102,6 +1715,13 @@ jobs:
                       public void onClick(View v) {
                           Sender.prefs(MainActivity.this).edit().putString("host", host.getText().toString().trim()).apply();
                           Toast.makeText(MainActivity.this, "Saved", Toast.LENGTH_SHORT).show();
+                      }
+                  }));
+
+                  root.addView(button("Browse all apps and launch them", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          startActivity(new Intent(MainActivity.this, AppListActivity.class));
                       }
                   }));
 
