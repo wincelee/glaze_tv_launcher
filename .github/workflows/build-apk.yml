@@ -188,6 +188,85 @@ jobs:
           d = sub_once(d, "0x24FFFFFF, 0x0DFFFFFF,", "0x4DFFFFFF, 0x26FFFFFF,", "glass gradient")
           d = sub_once(d, "edge.setColor(lightGlass ? 0x38FFFFFF :", "edge.setColor(lightGlass ? 0x73FFFFFF :", "glass rim")
           dd.write_text(d)
+
+          # ---- Bluetooth pill before Inputs: Bluetooth icon + this TV's Bluetooth name, opens Bluetooth settings ------
+          (main / "res/drawable/ic_bluetooth.xml").write_text("""<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="22dp" android:height="22dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF"
+                  android:pathData="M17.71,7.71L12,2h-1v7.59L6.41,5 5,6.41 10.59,12 5,17.59 6.41,19 11,14.41V22h1l5.71,-5.71 -4.3,-4.29 4.3,-4.29zM13,5.83l1.88,1.88L13,9.59V5.83zM14.88,16.29L13,18.17v-3.76l1.88,1.88z" />
+          </vector>
+          """)
+          lay = main / "res/layout/activity_main.xml"
+          l = lay.read_text()
+          anchor = '                <TextView\n                    android:id="@+id/btnInputs"'
+          assert l.count(anchor) == 1, "Inputs pill not found in layout"
+          l = l.replace(anchor, """                <TextView
+                              android:id="@+id/btnBluetooth"
+                              style="@style/TopButton"
+                              android:maxWidth="200dp"
+                              android:singleLine="true"
+                              android:ellipsize="end"
+                              android:text="Bluetooth"
+                              android:drawableStart="@drawable/ic_bluetooth"
+                              android:nextFocusDown="@+id/grid" />
+
+          """ + anchor, 1)
+          lay.write_text(l)
+
+          man = main / "AndroidManifest.xml"
+          m = man.read_text()
+          m = sub_once(m, '<package android:name="com.cvte.tv.globalui" />',
+                       '<package android:name="com.cvte.tv.globalui" />\n        <package android:name="com.android.bluetooth" />', "manifest queries")
+          m = sub_once(m, '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+                       '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.BLUETOOTH" />', "manifest permission")
+          man.write_text(m)
+
+          java = pkg / "MainActivity.java"
+          j = java.read_text()
+          j = sub_once(j, "    private TextView btnWifi;\n", "    private TextView btnWifi;\n    private TextView btnBluetooth;\n", "btnWifi field")
+          j = sub_once(j, "        btnInputs = findViewById(R.id.btnInputs);\n",
+                       """        btnInputs = findViewById(R.id.btnInputs);
+                  btnBluetooth = findViewById(R.id.btnBluetooth);
+                  btnBluetooth.setOnClickListener(v -> openBluetooth());
+          """, "btnInputs lookup")
+          j = sub_once(j, "int firstButton = btnInputs.getVisibility() == View.VISIBLE ? R.id.btnInputs : firstTopButton().getId();",
+                       "int firstButton = R.id.btnBluetooth;", "first pill")
+          j = sub_once(j, "        btnInputs.setOnKeyListener(pillKeys);\n", "        btnInputs.setOnKeyListener(pillKeys);\n        btnBluetooth.setOnKeyListener(pillKeys);\n", "pill keys")
+          j = sub_once(j, "            btnInputs.setVisibility(View.GONE);\n            btnWifi.setVisibility(View.GONE);",
+                       "            btnInputs.setVisibility(View.GONE);\n            btnBluetooth.setVisibility(View.GONE);\n            btnWifi.setVisibility(View.GONE);", "top menu")
+          j = sub_once(j, "        super.onResume();\n        resumed = true;", "        super.onResume();\n        refreshBluetoothPill();\n        resumed = true;", "onResume")
+          j = sub_once(j, "    private void openNetworkPill() {", """    /** The Bluetooth pill shows this TV's Bluetooth name ("Bluetooth off" while it is switched off). */
+              private void refreshBluetoothPill() {
+                  if (btnBluetooth == null) return;
+                  String label = "Bluetooth";
+                  try {
+                      android.bluetooth.BluetoothAdapter adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter();
+                      if (adapter != null) {
+                          String name = adapter.isEnabled() ? adapter.getName() : null;
+                          if (!adapter.isEnabled()) label = "Bluetooth off";
+                          else if (name != null && !name.isEmpty()) label = name;
+                      }
+                  } catch (Exception ignored) {
+                      // no permission or no Bluetooth: keep the plain label
+                  }
+                  btnBluetooth.setText(label);
+              }
+
+              /** Bluetooth settings: asked of com.android.bluetooth first, then of the TV's own Settings. */
+              private void openBluetooth() {
+                  Intent direct = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS).setPackage("com.android.bluetooth");
+                  if (getPackageManager().resolveActivity(direct, 0) != null) {
+                      open(direct);
+                      return;
+                  }
+                  open(systemIntent(Settings.ACTION_BLUETOOTH_SETTINGS));
+              }
+
+              private void openNetworkPill() {""", "openNetworkPill")
+          java.write_text(j)
+
           print("launcher tweaks applied")
           PY
 
@@ -4043,7 +4122,11 @@ jobs:
               const tr=document.createElement('tr');
               const n=document.createElement('td'); const cell=document.createElement('div'); cell.className='appcell'; cell.appendChild(icon(a));
               const nm=document.createElement('span'); nm.textContent=a.label; cell.appendChild(nm); n.appendChild(cell); tr.appendChild(n);
-              const p=document.createElement('td'); p.className='pkg'; p.textContent=a.package; tr.appendChild(p);
+              const p=document.createElement('td'); p.className='pkg';
+              const ptxt=document.createElement('span'); ptxt.textContent=a.package; p.appendChild(ptxt);
+              const cp=document.createElement('button'); cp.textContent='Copy'; cp.style.cssText='margin-left:10px;padding:2px 10px;font-size:13px';
+              cp.onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText(a.package);cp.textContent='Copied';setTimeout(()=>{cp.textContent='Copy'},1200)};
+              p.appendChild(cp); tr.appendChild(p);
               const t=document.createElement('td'); t.appendChild(badge({system:a.system})); tr.appendChild(t);
               const s=document.createElement('td'); s.className='t'; s.textContent=(a.disabled?'disabled':'')+(a.disabled&&!a.launchable?', ':'')+(a.launchable?'':'no screen'); tr.appendChild(s);
               rows.appendChild(tr);
