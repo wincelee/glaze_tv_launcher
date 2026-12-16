@@ -1,12 +1,12 @@
-name: Build Glaze TV launcher + App List + TV Tool APKs
+name: Build Glaze TV launcher + App List + TvTools APKs
 
 # Put this file in your repo at: .github/workflows/build-apk.yml
-# Then: Actions tab -> "Build Glaze TV launcher + App List + TV Tool APKs" -> Run workflow.
+# Then: Actions tab -> "Build Glaze TV launcher + App List + TvTools APKs" -> Run workflow.
 # Three APKs and one laptop script come out (Artifacts, and the repo's Releases page):
 #   cleanyourtv-launcher.apk  the Apple TV-style home screen (Netflix + Chrome in the dock, working Inputs button)
 #   app-list.apk              every installed app with tabs (All/User/System), Launch/Uninstall/Info buttons,
 #                             highlighted app + full package list sent to the laptop
-#   tv-tool.apk               "TV Tool": app-open toasts + laptop feed, app list, and "Screenshot features"
+#   tv-tools.apk              "TvTools": app-open toasts + laptop feed, app list, and "Screenshot features"
 #                             (screenshots, 10 s timer, remote key list, Left+Right shortcut)
 #   tv_watch_server.py        run on the laptop (python3 tv_watch_server.py), then open http://localhost:8000
 
@@ -1148,7 +1148,7 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --console=plain
 
-      - name: Create TV Tool app (formerly App Watch)
+      - name: Create TvTools app (formerly App Watch)
         run: |
           mkdir -p watcher/app/src/main/java/com/glaze/appwatch watcher/app/src/main/res/xml watcher/app/src/main/res/values
           cp -r src/launcher/gradle src/launcher/gradlew src/launcher/build.gradle src/launcher/settings.gradle src/launcher/gradle.properties watcher/
@@ -1221,7 +1221,7 @@ jobs:
               </queries>
 
               <application
-                  android:label="TV Tool"
+                  android:label="TvTools"
                   android:icon="@android:drawable/sym_def_app_icon"
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
                   android:allowBackup="false"
@@ -1278,7 +1278,7 @@ jobs:
                   <service
                       android:name=".WatchService"
                       android:exported="true"
-                      android:label="TV Tool"
+                      android:label="TvTools"
                       android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
                       <intent-filter>
                           <action android:name="android.accessibilityservice.AccessibilityService" />
@@ -1304,7 +1304,7 @@ jobs:
           cat > watcher/app/src/main/res/values/strings.xml <<'EOF_FILE'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <string name="service_description">TV Tool shows the name and package name of each app you open and sends it to your laptop. It also watches the remote keys for the Left and Right screenshot shortcut and the key list. It never blocks a key and does not read what is on the screen.</string>
+              <string name="service_description">TvTools shows the name and package name of each app you open and sends it to your laptop. It also watches the remote keys for the Left and Right screenshot shortcut and the key list. It never blocks a key and does not read what is on the screen.</string>
           </resources>
           EOF_FILE
           cat > watcher/app/src/main/java/com/glaze/appwatch/AppListActivity.java <<'EOF_FILE'
@@ -2169,7 +2169,7 @@ jobs:
               @Override
               public boolean dispatchKeyEvent(KeyEvent e) {
                   // Log the press, then let the key do its normal job (moving between buttons, Back).
-                  if (KeyLog.record(this, e, "TV Tool keys page") != null) render();
+                  if (KeyLog.record(this, e, "TvTools keys page") != null) render();
                   return super.dispatchKeyEvent(e);
               }
           }
@@ -2231,11 +2231,11 @@ jobs:
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setPadding(96, 48, 96, 48);
 
-                  root.addView(text("TV Tool", 28, Color.WHITE));
+                  root.addView(text("TvTools", 28, Color.WHITE));
                   status = text("", 17, Color.WHITE);
                   root.addView(status);
 
-                  root.addView(button("1. Allow usage access (turn on \"TV Tool\")", new View.OnClickListener() {
+                  root.addView(button("1. Allow usage access (turn on \"TvTools\")", new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
                           openUsageAccess();
@@ -2288,7 +2288,7 @@ jobs:
                   root.addView(button("3. Send a test message to the laptop", new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
-                          Sender.send(MainActivity.this, "TV Tool test", getPackageName());
+                          Sender.send(MainActivity.this, "TvTools test", getPackageName());
                           Toast.makeText(MainActivity.this, "Sent. Check the browser on the laptop.", Toast.LENGTH_LONG).show();
                       }
                   }));
@@ -2493,9 +2493,9 @@ jobs:
               public void onCreate() {
                   super.onCreate();
                   NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                  nm.createNotificationChannel(new NotificationChannel(CHANNEL, "TV Tool", NotificationManager.IMPORTANCE_MIN));
+                  nm.createNotificationChannel(new NotificationChannel(CHANNEL, "TvTools", NotificationManager.IMPORTANCE_MIN));
                   Notification n = new Notification.Builder(this, CHANNEL)
-                          .setContentTitle("TV Tool is running")
+                          .setContentTitle("TvTools is running")
                           .setSmallIcon(android.R.drawable.ic_dialog_info)
                           .build();
                   startForeground(1, n);
@@ -3086,7 +3086,7 @@ jobs:
                   ShotService s = instance;
                   if (s == null || s.projection == null) {
                       Toast.makeText(c.getApplicationContext(),
-                              "TV Tool: open the TV Tool, Screenshot features, and allow screen capture first", Toast.LENGTH_LONG).show();
+                              "TvTools: open the TvTools, Screenshot features, and allow screen capture first", Toast.LENGTH_LONG).show();
                       return;
                   }
                   s.capture(why);
@@ -3096,7 +3096,7 @@ jobs:
               public void onCreate() {
                   super.onCreate();
                   NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                  nm.createNotificationChannel(new NotificationChannel("tvtool", "TV Tool screenshots", NotificationManager.IMPORTANCE_MIN));
+                  nm.createNotificationChannel(new NotificationChannel("tvtool", "TvTools screenshots", NotificationManager.IMPORTANCE_MIN));
               }
 
               @SuppressWarnings("deprecation")
@@ -3104,7 +3104,7 @@ jobs:
               public int onStartCommand(Intent intent, int flags, int startId) {
                   if (intent != null && intent.hasExtra("data")) {
                       Notification n = new Notification.Builder(this, "tvtool")
-                              .setContentTitle("TV Tool: screen capture ready")
+                              .setContentTitle("TvTools: screen capture ready")
                               .setSmallIcon(android.R.drawable.ic_menu_camera)
                               .build();
                       if (Build.VERSION.SDK_INT >= 29) {
@@ -3121,7 +3121,7 @@ jobs:
                                   @Override
                                   public void onStop() {
                                       projection = null;
-                                      result("The screen-capture permission ended. Open TV Tool, Screenshot features, and allow it again.");
+                                      result("The screen-capture permission ended. Open TvTools, Screenshot features, and allow it again.");
                                   }
                               }, main);
                           }
@@ -3235,7 +3235,7 @@ jobs:
               private void capture(final String why) {
                   final MediaProjection mp = projection;
                   if (mp == null || bg == null) {
-                      toast("TV Tool: open the TV Tool, Screenshot features, and allow screen capture first");
+                      toast("TvTools: open the TvTools, Screenshot features, and allow screen capture first");
                       return;
                   }
                   if (capturing) return;
@@ -3357,7 +3357,7 @@ jobs:
 
               private void failed(String why) {
                   result("FAILED: " + why);
-                  toast("TV Tool: " + why);
+                  toast("TvTools: " + why);
               }
 
               private void upload(final byte[] jpg, final boolean blank, final String why, final String pkg, final String label) {
@@ -3511,7 +3511,7 @@ jobs:
           }
           EOF_FILE
 
-      - name: Build TV Tool APK
+      - name: Build TvTools APK
         working-directory: watcher
         run: |
           echo "sdk.dir=$ANDROID_HOME" > local.properties
@@ -3522,7 +3522,7 @@ jobs:
         run: |
           cat > tv_watch_server.py <<'EOF_FILE'
           #!/usr/bin/env python3
-          """TV Tool: shows what is happening on your TV (opened apps, highlighted apps, remote key presses,
+          """TvTools: shows what is happening on your TV (opened apps, highlighted apps, remote key presses,
           screenshots), live, in a browser on this computer.
 
           Run:   python3 tv_watch_server.py        (Windows: py tv_watch_server.py)
@@ -3647,7 +3647,7 @@ jobs:
 
           PAGE = r"""<!doctype html>
           <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-          <title>TV Tool</title>
+          <title>TvTools</title>
           <style>
             :root{color-scheme:light dark;--bg:#fff;--fg:#14171a;--mut:#6b7280;--card:#f3f4f6;--acc:#0a7d5a;--line:#e5e7eb;--sys:#b45309;--sysbg:#fef3c7;--usr:#0a7d5a;--usrbg:#d1fae5}
             @media (prefers-color-scheme:dark){:root{--bg:#0e1113;--fg:#eef0f2;--mut:#8b949e;--card:#181c20;--acc:#3ddc97;--line:#262c31;--sys:#fbbf24;--sysbg:#3a2e0b;--usr:#3ddc97;--usrbg:#0f2f22}}
@@ -3678,7 +3678,7 @@ jobs:
             input{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);min-width:240px}
             button.sel{border-color:var(--acc);font-weight:600}
           </style></head><body><main>
-          <h1>TV Tool <span class="status" style="text-transform:none;letter-spacing:0;font-weight:400"><span class="dot" id="dot"></span><span id="st">connecting</span></span></h1>
+          <h1>TvTools <span class="status" style="text-transform:none;letter-spacing:0;font-weight:400"><span class="dot" id="dot"></span><span id="st">connecting</span></span></h1>
           <div class="now" id="hovbox">
             <strong>Highlighted on the TV</strong> <span class="status">(in the app list)</span>
             <div id="hovnone" class="empty" style="padding:12px 0 0">Nothing highlighted yet. Open the App List on the TV and move over an app.</div>
@@ -3725,7 +3725,7 @@ jobs:
             <div class="row" style="margin:0 0 8px"><strong>Remote key presses</strong>
               <span class="status">(newest first)</span><button id="clearkeys">Clear</button></div>
             <table><thead><tr><th>Time</th><th>Key</th><th>Keycode</th><th>ScanCode</th><th>Where</th></tr></thead><tbody id="keyrows"></tbody></table>
-            <div class="empty" id="keyempty">No key presses yet. On the TV open TV Tool, Screenshot features, Remote keys.</div>
+            <div class="empty" id="keyempty">No key presses yet. On the TV open TvTools, Screenshot features, Remote keys.</div>
           </div>
           <div class="now" id="diagbox" style="display:none">
             <strong>TV troubleshooting info</strong> <span class="status" id="diagtime"></span>
@@ -3870,7 +3870,7 @@ jobs:
           $('takeshot').onclick=()=>{
             $('shotst').textContent='Asking the TV...'; checkTv();
             fetch('/command',{method:'POST'}).then(r=>r.json()).then(j=>{
-              $('shotst').textContent=j.tv_polling?'Asked the TV. The picture appears here in a moment.':'The TV is not listening. Open TV Tool on the TV, Screenshot features, and allow screen capture.';
+              $('shotst').textContent=j.tv_polling?'Asked the TV. The picture appears here in a moment.':'The TV is not listening. Open TvTools on the TV, Screenshot features, and allow screen capture.';
             }).catch(()=>{$('shotst').textContent='Could not reach the server.'});
           };
           fetch('/shots').then(r=>r.json()).then(l=>{shotList=l;renderShots()}).catch(()=>{});
@@ -4148,7 +4148,7 @@ jobs:
         run: |
           cp src/launcher/app/build/outputs/apk/release/app-release.apk cleanyourtv-launcher.apk
           cp lister/app/build/outputs/apk/release/app-release.apk app-list.apk
-          cp watcher/app/build/outputs/apk/release/app-release.apk tv-tool.apk
+          cp watcher/app/build/outputs/apk/release/app-release.apk tv-tools.apk
                     ls -l *.apk
 
       - uses: actions/upload-artifact@v4
@@ -4157,7 +4157,7 @@ jobs:
           path: |
             cleanyourtv-launcher.apk
             app-list.apk
-            tv-tool.apk
+            tv-tools.apk
             tv_watch_server.py
 
       - name: Publish to a release (easy to download on the TV)
@@ -4168,5 +4168,5 @@ jobs:
           files: |
             cleanyourtv-launcher.apk
             app-list.apk
-            tv-tool.apk
+            tv-tools.apk
             tv_watch_server.py
