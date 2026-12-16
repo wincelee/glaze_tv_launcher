@@ -2032,6 +2032,140 @@ jobs:
               }
           }
           EOF_FILE
+          cat > watcher/app/src/main/java/com/glaze/appwatch/FileFetcher.java <<'EOF_FILE'
+          package com.glaze.appwatch;
+
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLConnection;
+
+          /**
+           * Picks up files uploaded on the laptop page and saves them in the TV's Download/TvTools folder,
+           * where the TV's file manager shows them. Runs on a background thread, called every few seconds.
+           */
+          final class FileFetcher {
+              static final String FOLDER = "TvTools";
+
+              private FileFetcher() {}
+
+              static void fetchPending(Context c) {
+                  String base = Sender.base(c);
+                  if (base == null) return;
+                  try {
+                      JSONArray pending = new JSONArray(readAll(open(base + "/files/pending", "GET", 5000)));
+                      for (int i = 0; i < pending.length(); i++) {
+                          JSONObject f = pending.getJSONObject(i);
+                          receive(c, base, f.getInt("id"), f.getString("name"));
+                      }
+                  } catch (Exception ignored) {
+                      // laptop not reachable right now: try again at the next tick
+                  }
+              }
+
+              private static void receive(Context c, String base, int id, String rawName) {
+                  String result;
+                  boolean ok = false;
+                  HttpURLConnection u = null;
+                  try {
+                      String name = rawName.replace('\\', '/');
+                      name = name.substring(name.lastIndexOf('/') + 1).trim();
+                      if (name.isEmpty()) name = "file";
+                      u = open(base + "/files/" + id + "/data", "GET", 30000);
+                      if (u.getResponseCode() != 200) throw new Exception("the laptop answered " + u.getResponseCode());
+                      result = save(c, name, u.getInputStream());
+                      ok = true;
+                  } catch (Exception e) {
+                      result = String.valueOf(e);
+                  } finally {
+                      if (u != null) u.disconnect();
+                  }
+                  try {
+                      byte[] body = new JSONObject().put("ok", ok).put("msg", result).toString().getBytes("UTF-8");
+                      HttpURLConnection d = open(base + "/files/" + id + "/done", "POST", 8000);
+                      d.setDoOutput(true);
+                      d.setFixedLengthStreamingMode(body.length);
+                      OutputStream os = d.getOutputStream();
+                      os.write(body);
+                      os.close();
+                      d.getResponseCode();
+                      d.disconnect();
+                  } catch (Exception ignored) {
+                      // the laptop will list it as waiting until the next try; it is not delivered twice
+                  }
+              }
+
+              /** Writes the stream to Download/TvTools; returns where it went. */
+              private static String save(Context c, String name, InputStream in) throws Exception {
+                  byte[] buf = new byte[64 * 1024];
+                  int n;
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      ContentResolver cr = c.getContentResolver();
+                      String mime = URLConnection.guessContentTypeFromName(name);
+                      ContentValues v = new ContentValues();
+                      v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                      v.put(MediaStore.MediaColumns.MIME_TYPE, mime == null ? "application/octet-stream" : mime);
+                      v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + FOLDER);
+                      v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                      Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                      if (uri == null) throw new Exception("the TV would not create the file");
+                      try (OutputStream os = cr.openOutputStream(uri)) {
+                          if (os == null) throw new Exception("could not open the file for writing");
+                          while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                      } catch (Exception e) {
+                          cr.delete(uri, null, null);
+                          throw e;
+                      }
+                      ContentValues done = new ContentValues();
+                      done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                      cr.update(uri, done, null, null);
+                      return "Download/" + FOLDER + "/" + name;
+                  }
+                  File dir = new File(c.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), FOLDER);
+                  if (!dir.isDirectory() && !dir.mkdirs()) throw new Exception("could not create " + dir);
+                  File out = new File(dir, name);
+                  try (FileOutputStream os = new FileOutputStream(out)) {
+                      while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                  }
+                  return out.getAbsolutePath();
+              }
+
+              private static HttpURLConnection open(String url, String method, int readTimeout) throws Exception {
+                  HttpURLConnection u = (HttpURLConnection) new URL(url).openConnection();
+                  u.setRequestMethod(method);
+                  u.setConnectTimeout(4000);
+                  u.setReadTimeout(readTimeout);
+                  return u;
+              }
+
+              private static String readAll(HttpURLConnection u) throws Exception {
+                  try (InputStream in = u.getInputStream()) {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[4096];
+                      int n;
+                      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                      return out.toString("UTF-8");
+                  } finally {
+                      u.disconnect();
+                  }
+              }
+          }
+          EOF_FILE
           cat > watcher/app/src/main/java/com/glaze/appwatch/Foreground.java <<'EOF_FILE'
           package com.glaze.appwatch;
 
@@ -2578,6 +2712,7 @@ jobs:
                           heartbeat();
                           pollForeground();
                           maybeScan();
+                          maybeFetchFiles();
                       } catch (Exception ignored) {
                           // never let the loop die
                       }
@@ -2642,6 +2777,28 @@ jobs:
                               Sender.prefs(this).getInt("usage_events", 0) + 1).apply();
                       Reporter.report(this, current);
                   }
+              }
+
+              private long lastFiles = 0;
+              private volatile boolean fetching = false;
+
+              /** Every 4 seconds: ask the laptop whether a file was uploaded for this TV, and save it in Download/TvTools. */
+              private void maybeFetchFiles() {
+                  long now = System.currentTimeMillis();
+                  if (fetching || now - lastFiles < 4000 || Sender.base(this) == null) return;
+                  lastFiles = now;
+                  fetching = true;
+                  final Context app = getApplicationContext();
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              FileFetcher.fetchPending(app);
+                          } finally {
+                              fetching = false;
+                          }
+                      }
+                  }).start();
               }
 
               private void maybeScan() {
@@ -3644,9 +3801,13 @@ jobs:
           MAX_KEYS = 500
 
           SHOTS_DIR = os.environ.get("SHOTS_DIR", "shots")
+          UPLOADS_DIR = os.environ.get("UPLOADS_DIR", "uploads")
+          files = []              # files uploaded on the page, waiting for / delivered to the TV (newest last)
+          file_counter = [0]
           shots = []              # screenshots sent by the TV (newest last), each with its JPEG bytes
           shot_counter = [0]
           commands = queue.Queue()  # "take a screenshot" requests waiting for the TV to pick them up
+          last_files_poll = [0.0]  # when the TV last asked whether a file is waiting
           last_poll = [0.0]       # when the TV last asked for a command
           applist = {"data": None}  # latest list of every installed app, sent from the TV
           state = {"hover": None} # the app currently highlighted in the TV app list
@@ -3656,6 +3817,10 @@ jobs:
           history = []            # newest last
           clients = []            # one queue per open browser tab
           lock = threading.Lock()
+
+
+          def file_meta(f):
+              return {k: v for k, v in f.items() if k != "path"}
 
 
           def remove_file(path):
@@ -3826,6 +3991,14 @@ jobs:
             <table><thead><tr><th>Time</th><th>Key</th><th>Keycode</th><th>ScanCode</th><th>Where</th></tr></thead><tbody id="keyrows"></tbody></table>
             <div class="empty" id="keyempty">No key presses yet. On the TV open TvTools, Screenshot features, Remote keys.</div>
           </div>
+          <div class="now" id="filebox">
+            <div class="row" style="margin:0 0 8px"><strong>Send files to the TV</strong>
+              <span class="status" id="fileready"></span><button id="clearfiles">Clear list</button></div>
+            <div class="status">The TV saves each file in its Download/TvTools folder, so it shows up in the TV's file manager. Needs TvTools running on the TV.</div>
+            <div class="row"><input type="file" id="filepick" multiple><button id="sendfile">Upload to the TV</button></div>
+            <div class="status" id="filest" style="margin-top:6px"></div>
+            <table style="margin-top:8px"><thead><tr><th>Time</th><th>File</th><th>Size</th><th>Status</th><th></th></tr></thead><tbody id="filerows"></tbody></table>
+          </div>
           <div class="now" id="diagbox" style="display:none">
             <strong>TV troubleshooting info</strong> <span class="status" id="diagtime"></span>
             <pre id="diagtext" style="white-space:pre-wrap;font:14px ui-monospace,Menlo,Consolas,monospace;margin:12px 0 0"></pre>
@@ -3834,7 +4007,7 @@ jobs:
           </main>
           <script>
           const $=id=>document.getElementById(id);
-          let hovList=[], keyList=[], items=[], lastDiag=null, iconVer={}, hov=null, shotList=[], appData=null, appTab='all';
+          let fileList=[], hovList=[], keyList=[], items=[], lastDiag=null, iconVer={}, hov=null, shotList=[], appData=null, appTab='all';
           function fmt(t){return new Date(t*1000).toLocaleTimeString()}
           function icon(e,cls){
             const box=document.createElement('span'); box.style.display='contents';
@@ -3927,6 +4100,21 @@ jobs:
               rows.appendChild(tr);
             }
           }
+          function fsize(n){return n>=1048576?(n/1048576).toFixed(1)+' MB':Math.max(1,Math.round(n/1024))+' KB'}
+          function renderFiles(){
+            const rows=$('filerows'); rows.textContent='';
+            for(const f of fileList.slice().reverse()){
+              const tr=document.createElement('tr');
+              const st=f.status==='delivered'?'Saved on the TV (Download/TvTools)':f.status==='failed'?'Failed: '+(f.msg||'unknown error'):'Waiting for the TV...';
+              for(const [v,c] of [[fmt(f.time),'t'],[f.name,'pkg'],[fsize(f.size),'t'],[st,'']]){
+                const td=document.createElement('td'); if(c)td.className=c; td.textContent=v; tr.appendChild(td);
+              }
+              const td=document.createElement('td'); const b=document.createElement('button'); b.textContent='Delete';
+              b.onclick=()=>fetch('/files/'+f.id+'/delete',{method:'POST'}); td.appendChild(b); tr.appendChild(td);
+              rows.appendChild(tr);
+            }
+          }
+          function loadFiles(){fetch('/files').then(r=>r.json()).then(j=>{fileList=j.files;renderFiles();$('fileready').textContent=j.tv_polling?'● TV ready':'○ TV not listening'}).catch(()=>{})}
           function showDiag(e){lastDiag=e;$('diagbox').style.display='block';$('diagtext').textContent=e.text;$('diagtime').textContent=fmt(e.time)}
           function render(){
             const d=items.filter(e=>e.kind==='diag'); if(d.length)showDiag(d[d.length-1]);
@@ -3951,6 +4139,9 @@ jobs:
             renderHover();
           }
           function add(e){
+            if(e.kind==='file'){const i=fileList.findIndex(x=>x.id===e.id);if(i>=0)fileList[i]=e;else fileList.push(e);renderFiles();return}
+            if(e.kind==='file_deleted'){fileList=fileList.filter(x=>x.id!==e.id);renderFiles();return}
+            if(e.kind==='files_cleared'){fileList=[];renderFiles();return}
             if(e.kind==='applist'){loadApps();return}
             if(e.kind==='applist_cleared'){appData=null;renderApps();return}
             if(e.kind==='shot'){shotList.push(e);renderShots();$('shotst').textContent='Screenshot received.';return}
@@ -3969,7 +4160,20 @@ jobs:
           $('clearapps').onclick=()=>{if(confirm('Clear the list of apps installed on the TV?'))fetch('/applist/clear',{method:'POST'})};
           $('copyapps').onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText(appsShown().map(a=>a.package).join('\n'))};
           $('csvapps').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+appsCsv()],{type:'text/csv'}));a.download='tv-apps.csv';a.click()};
-          loadApps();
+          loadApps(); loadFiles(); setInterval(loadFiles,5000);
+          $('sendfile').onclick=async()=>{
+            const picked=[...$('filepick').files]; if(!picked.length){$('filest').textContent='Choose a file first.';return}
+            for(const file of picked){
+              await new Promise(res=>{
+                const x=new XMLHttpRequest(); x.open('POST','/upload'); x.setRequestHeader('X-Filename',encodeURIComponent(file.name));
+                x.upload.onprogress=e=>{if(e.lengthComputable)$('filest').textContent='Uploading '+file.name+': '+Math.round(100*e.loaded/e.total)+'%'};
+                x.onload=()=>{$('filest').textContent=x.status===200?'Uploaded '+file.name+'. The TV picks it up within a few seconds.':'Upload failed ('+x.status+')';res()};
+                x.onerror=()=>{$('filest').textContent='Upload failed';res()}; x.send(file);
+              });
+            }
+            $('filepick').value='';
+          };
+          $('clearfiles').onclick=()=>{if(fileList.length&&confirm('Clear the list? Files already on the TV stay there.'))fetch('/files/clear',{method:'POST'})};
           $('takeshot').onclick=()=>{
             $('shotst').textContent='Asking the TV...'; checkTv();
             fetch('/command',{method:'POST'}).then(r=>r.json()).then(j=>{
@@ -4083,6 +4287,77 @@ jobs:
                       print(time.strftime("%H:%M:%S"), "app list received:", len(apps), "apps from", data.get("device", "?"), flush=True)
                       broadcast({"kind": "applist", "count": len(apps), "time": data["time"]})
                       self._json(200, {"ok": True, "count": len(apps)})
+                  elif self.path.startswith("/upload"):
+                      # Raw file body, streamed to disk. The name comes in the X-Filename header (URL-encoded).
+                      name = os.path.basename(unquote(self.headers.get("X-Filename", "")).replace("\\", "/")).strip() or "file"
+                      n = int(self.headers.get("Content-Length") or 0)
+                      if n <= 0:
+                          self.send_error(400)
+                          return
+                      with lock:
+                          file_counter[0] += 1
+                          fid = file_counter[0]
+                      path = os.path.join(UPLOADS_DIR, "%d-%s" % (fid, "".join(c if c.isalnum() or c in "._-" else "_" for c in name)))
+                      try:
+                          os.makedirs(UPLOADS_DIR, exist_ok=True)
+                          left = n
+                          with open(path, "wb") as out:
+                              while left > 0:
+                                  chunk = self.rfile.read(min(1 << 20, left))
+                                  if not chunk:
+                                      break
+                                  out.write(chunk)
+                                  left -= len(chunk)
+                          if left:
+                              remove_file(path)
+                              self.send_error(400)
+                              return
+                      except OSError as e:
+                          self._json(500, {"ok": False, "error": str(e)})
+                          return
+                      f = {"id": fid, "name": name, "size": n, "time": time.time(), "status": "waiting", "msg": "", "path": path}
+                      with lock:
+                          files.append(f)
+                      print(time.strftime("%H:%M:%S"), "file uploaded for the TV:", name, "|", n // 1024, "KB", flush=True)
+                      broadcast(dict(file_meta(f), kind="file"))
+                      self._json(200, {"ok": True, "id": fid, "tv_polling": time.time() - last_files_poll[0] < 15})
+                  elif self.path.startswith("/files/") and self.path.endswith("/done"):
+                      fid = unquote(self.path[len("/files/"):-len("/done")])
+                      try:
+                          info = json.loads(self._body(65536).decode("utf-8") or "{}")
+                      except Exception:
+                          info = {}
+                      f = next((x for x in files if str(x["id"]) == fid), None)
+                      if f is None:
+                          self._json(404, {"ok": False})
+                          return
+                      f["status"] = "delivered" if info.get("ok") else "failed"
+                      f["msg"] = str(info.get("msg", ""))
+                      print(time.strftime("%H:%M:%S"), "file", f["name"], "->", f["status"], f["msg"], flush=True)
+                      broadcast(dict(file_meta(f), kind="file"))
+                      self._json(200, {"ok": True})
+                  elif self.path.startswith("/files/") and self.path.endswith("/delete"):
+                      self._body(1024)
+                      fid = unquote(self.path[len("/files/"):-len("/delete")])
+                      with lock:
+                          f = next((x for x in files if str(x["id"]) == fid), None)
+                          if f:
+                              files.remove(f)
+                      if f is None:
+                          self._json(404, {"ok": False})
+                          return
+                      remove_file(f["path"])
+                      broadcast({"kind": "file_deleted", "id": f["id"]})
+                      self._json(200, {"ok": True})
+                  elif self.path == "/files/clear":
+                      self._body(1024)
+                      with lock:
+                          gone = list(files)
+                          del files[:]
+                      for f in gone:
+                          remove_file(f["path"])
+                      broadcast({"kind": "files_cleared"})
+                      self._json(200, {"ok": True})
                   elif self.path == "/applist/clear":
                       self._body(1024)
                       applist["data"] = None
@@ -4216,6 +4491,27 @@ jobs:
                       self.send_header("Cache-Control", "no-cache")
                       self.end_headers()
                       self.wfile.write(png)
+                  elif self.path == "/files/pending":
+                      last_files_poll[0] = time.time()
+                      self._json(200, [{"id": f["id"], "name": f["name"], "size": f["size"]} for f in files if f["status"] == "waiting"])
+                  elif self.path.startswith("/files/") and self.path.endswith("/data"):
+                      fid = unquote(self.path[len("/files/"):-len("/data")])
+                      f = next((x for x in files if str(x["id"]) == fid), None)
+                      if f is None or not os.path.exists(f["path"]):
+                          self.send_error(404)
+                          return
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/octet-stream")
+                      self.send_header("Content-Length", str(os.path.getsize(f["path"])))
+                      self.end_headers()
+                      with open(f["path"], "rb") as src:
+                          while True:
+                              chunk = src.read(1 << 20)
+                              if not chunk:
+                                  break
+                              self.wfile.write(chunk)
+                  elif self.path == "/files":
+                      self._json(200, {"files": [file_meta(f) for f in files], "tv_polling": time.time() - last_files_poll[0] < 15})
                   elif self.path == "/keys":
                       self._json(200, keys)
                   elif self.path == "/hovers":
