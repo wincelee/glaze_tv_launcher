@@ -3,10 +3,11 @@ name: Build Glaze TV launcher + App List + TvTools APKs
 # Put this file in your repo at: .github/workflows/build-apk.yml
 # Then: Actions tab -> "Build Glaze TV launcher + App List + TvTools APKs" -> Run workflow.
 # Three APKs and one laptop script come out (Artifacts, and the repo's Releases page):
-#   cleanyourtv-launcher.apk  the Apple TV-style home screen (Netflix + Chrome in the dock, working Inputs button)
+#   cleanyourtv-launcher.apk  home screen styled like the macOS dock: frosted-glass dock of rounded app icons
+#                             (Netflix + Chrome in the dock, working Inputs button)
 #   app-list.apk              every installed app with tabs (All/User/System), Launch/Uninstall/Info buttons,
 #                             highlighted app + full package list sent to the laptop
-#   tv-tools.apk              "TvTools": app-open toasts + laptop feed, app list, and "Screenshot features"
+#   tv-tools.apk               "TvTools": app-open toasts + laptop feed, app list, and "Screenshot features"
 #                             (screenshots, 10 s timer, remote key list, Left+Right shortcut)
 #   tv_watch_server.py        run on the laptop (python3 tv_watch_server.py), then open http://localhost:8000
 
@@ -113,6 +114,76 @@ jobs:
             }""", 1)
           adapter.write_text(a)
           print("launcher patched")
+          PY
+
+      - name: Restyle launcher home screen like the macOS dock (glass dock, rounded icons)
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          main = pathlib.Path("src/launcher/app/src/main")
+          pkg = main / "java/com/gathin/tvhome"
+
+
+          def sub_once(text, old, new, what):
+              assert text.count(old) == 1, what + " not found exactly once"
+              return text.replace(old, new, 1)
+
+
+          # ---- config.xml: a macOS-style dock of app icons, over a dusk sky -------------------------------
+          cfg = main / "res/values/config.xml"
+          s = cfg.read_text()
+          for name, value in [("uniform_tiles", "true"), ("dock_glass", "true"), ("dock_even_padding", "true"),
+                              ("dock_band", "true")]:
+              s, n = re.subn(r'(<bool name="%s">)[^<]*(</bool>)' % name, lambda m: m.group(1) + value + m.group(2), s, count=1)
+              assert n == 1, name + " not found"
+          for name, value in [("columns", "8")]:
+              s, n = re.subn(r'(<integer name="%s">)[^<]*(</integer>)' % name, lambda m: m.group(1) + value + m.group(2), s, count=1)
+              assert n == 1, name + " not found"
+          cfg.write_text(s)
+
+          # ---- layout: pull the grid in from the screen edges, so the dock floats in the middle ----------
+          lay = main / "res/layout/activity_main.xml"
+          l = lay.read_text()
+          old = '''                android:paddingStart="10dp"
+                          android:paddingEnd="10dp"
+                          android:clipToPadding="false"
+                          android:clipChildren="false"
+                          android:overScrollMode="never"'''
+          assert l.count(old) == 1, "grid padding not found"
+          l = l.replace(old, old.replace('"10dp"', '"80dp"'), 1)
+          lay.write_text(l)
+
+          # ---- AppAdapter: square tiles, icon fills the tile with rounded (squircle-like) corners, no card ---
+          ad = pkg / "AppAdapter.java"
+          a = ad.read_text()
+          a = sub_once(a, "DESIGN_W_DP = 180f, DESIGN_H_DP = 101f;", "DESIGN_W_DP = 180f, DESIGN_H_DP = 180f;", "tile design size")
+          a = sub_once(a, "return 16f * density * Math.min(1f, tileWidthPx / (DESIGN_W_DP * density));",
+                       "return 0.225f * tileWidthPx;", "cornerRadius")
+          a = sub_once(a, "iconLp.width = iconLp.height = Math.round(h * ICON_SHARE);\n            iconLp.bottomMargin = 0;\n            icon.setLayoutParams(iconLp);",
+                       """iconLp.width = iconLp.height = h;
+                      iconLp.bottomMargin = 0;
+                      icon.setLayoutParams(iconLp);
+                      final float iconRadius = cornerRadius(w, density);
+                      icon.setClipToOutline(true);
+                      icon.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                          @Override
+                          public void getOutline(View view, android.graphics.Outline outline) {
+                              outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), iconRadius);
+                          }
+                      });""", "uniform icon size")
+          a = sub_once(a, "h.card.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, e.backdrop));",
+                       "h.card.setBackground(null);", "tile backdrop")
+          ad.write_text(a)
+
+          # ---- DockDecoration: a brighter frosted-glass dock with a clear rim ---------------------------------
+          dd = pkg / "DockDecoration.java"
+          d = dd.read_text()
+          d = sub_once(d, "0x24FFFFFF, 0x0DFFFFFF,", "0x4DFFFFFF, 0x26FFFFFF,", "glass gradient")
+          d = sub_once(d, "edge.setColor(lightGlass ? 0x38FFFFFF :", "edge.setColor(lightGlass ? 0x73FFFFFF :", "glass rim")
+          dd.write_text(d)
+          print("macOS-style home screen patched")
           PY
 
       - name: Build launcher APK
