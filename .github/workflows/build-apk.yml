@@ -3,8 +3,8 @@ name: Build Glaze TV launcher + App List + TvTools APKs
 # Put this file in your repo at: .github/workflows/build-apk.yml
 # Then: Actions tab -> "Build Glaze TV launcher + App List + TvTools APKs" -> Run workflow.
 # Three APKs and one laptop script come out (Artifacts, and the repo's Releases page):
-#   cleanyourtv-launcher.apk  home screen styled like the macOS dock: frosted-glass dock of rounded app icons
-#                             (Netflix + Chrome in the dock, working Inputs button)
+#   cleanyourtv-launcher.apk  home screen with a frosted-glass dock of Netflix, Chrome, Brave and YouTube, a bigger
+#                             hover pop-up, a + Add apps button, and a working Inputs button
 #   app-list.apk              every installed app with tabs (All/User/System), Launch/Uninstall/Info buttons,
 #                             highlighted app + full package list sent to the laptop
 #   tv-tools.apk               "TvTools": app-open toasts + laptop feed, app list, and "Screenshot features"
@@ -116,7 +116,7 @@ jobs:
           print("launcher patched")
           PY
 
-      - name: Restyle launcher home screen like the macOS dock (glass dock, rounded icons)
+      - name: Launcher tweaks (4-app glass dock, bigger hover zoom, + Add apps button)
         run: |
           python3 - <<'PY'
           import pathlib
@@ -131,16 +131,15 @@ jobs:
               return text.replace(old, new, 1)
 
 
-          # ---- config.xml: a macOS-style dock of app icons, over a dusk sky -------------------------------
+          # ---- config.xml ----------------------------------------------------------------------------------
           cfg = main / "res/values/config.xml"
           s = cfg.read_text()
-          for name, value in [("uniform_tiles", "true"), ("dock_glass", "true"), ("dock_even_padding", "true"),
-                              ("dock_band", "true")]:
-              s, n = re.subn(r'(<bool name="%s">)[^<]*(</bool>)' % name, lambda m: m.group(1) + value + m.group(2), s, count=1)
-              assert n == 1, name + " not found"
-          for name, value in [("columns", "4")]:
-              s, n = re.subn(r'(<integer name="%s">)[^<]*(</integer>)' % name, lambda m: m.group(1) + value + m.group(2), s, count=1)
-              assert n == 1, name + " not found"
+          # A frosted-glass dock band; the tiles keep the launcher's own size and spacing.
+          s, n = re.subn(r'(<bool name="dock_glass">)[^<]*(</bool>)', lambda m: m.group(1) + "true" + m.group(2), s, count=1)
+          assert n == 1, "dock_glass not found"
+          # The App library: a pill after the last row that opens the list of every app, so any app can be added to Home.
+          s, n = re.subn(r'(<bool name="app_library">)[^<]*(</bool>)', lambda m: m.group(1) + "true" + m.group(2), s, count=1)
+          assert n == 1, "app_library not found"
           # Dock: only Netflix, Chrome, Brave and YouTube; every other app stays in the grid below, as before.
           dock = """<string-array name="dock_apps">
                   <item>com.netflix.ninja</item>
@@ -156,51 +155,40 @@ jobs:
           assert n == 1, "fill_dock not found"
           cfg.write_text(s)
 
-          # ---- layout: pull the grid in from the screen edges, so the dock floats in the middle ----------
-          lay = main / "res/layout/activity_main.xml"
-          l = lay.read_text()
-          old = '''                android:paddingStart="10dp"
-                          android:paddingEnd="10dp"
-                          android:clipToPadding="false"
-                          android:clipChildren="false"
-                          android:overScrollMode="never"'''
-          assert l.count(old) == 1, "grid padding not found"
-          l = l.replace(old, old.replace('"10dp"', '"200dp"'), 1)
-          lay.write_text(l)
+          # ---- "+ Add apps" pill at the bottom of the grid (opens the App library) ---------------------------
+          (main / "res/drawable/ic_plus.xml").write_text("""<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="22dp" android:height="22dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF"
+                  android:pathData="M11,4h2v7h7v2h-7v7h-2v-7H4v-2h7z" />
+          </vector>
+          """)
+          row = main / "res/layout/row_app_library.xml"
+          r = row.read_text()
+          r = sub_once(r, 'android:drawableStart="@drawable/ic_apps_pill"', 'android:drawableStart="@drawable/ic_plus"', "library pill icon")
+          row.write_text(r)
+          strings = main / "res/values/strings.xml"
+          t = strings.read_text()
+          t, n = re.subn(r'(<string name="app_library">)[^<]*(</string>)', lambda m: m.group(1) + "Add apps" + m.group(2), t, count=1)
+          assert n == 1, "app_library string not found"
+          strings.write_text(t)
 
-          # ---- AppAdapter: square tiles, icon fills the tile with rounded (squircle-like) corners, no card ---
+          # ---- AppAdapter: a stronger pop-up for the focused app --------------------------------------------
+          # (FOCUS_SCALE only sizes the tiles and stays 1.10, so the spacing is unchanged.)
           ad = pkg / "AppAdapter.java"
           a = ad.read_text()
-          # Stronger pop-up when an app is focused (was 1.10 / 1.12); the tile size leaves room for it.
-          a = sub_once(a, "static final float FOCUS_SCALE = 1.10f;", "static final float FOCUS_SCALE = 1.28f;", "FOCUS_SCALE")
           a = sub_once(a, "return !animations ? 1f : advancedEffects ? 1.12f : 1.10f;",
-                       "return !animations ? 1f : advancedEffects ? 1.30f : 1.28f;", "focusScale")
-          a = sub_once(a, "DESIGN_W_DP = 180f, DESIGN_H_DP = 101f;", "DESIGN_W_DP = 180f, DESIGN_H_DP = 180f;", "tile design size")
-          a = sub_once(a, "return 16f * density * Math.min(1f, tileWidthPx / (DESIGN_W_DP * density));",
-                       "return 0.225f * tileWidthPx;", "cornerRadius")
-          a = sub_once(a, "iconLp.width = iconLp.height = Math.round(h * ICON_SHARE);\n            iconLp.bottomMargin = 0;\n            icon.setLayoutParams(iconLp);",
-                       """iconLp.width = iconLp.height = h;
-                      iconLp.bottomMargin = 0;
-                      icon.setLayoutParams(iconLp);
-                      final float iconRadius = cornerRadius(w, density);
-                      icon.setClipToOutline(true);
-                      icon.setOutlineProvider(new android.view.ViewOutlineProvider() {
-                          @Override
-                          public void getOutline(View view, android.graphics.Outline outline) {
-                              outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), iconRadius);
-                          }
-                      });""", "uniform icon size")
-          a = sub_once(a, "h.card.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, e.backdrop));",
-                       "h.card.setBackground(null);", "tile backdrop")
+                       "return !animations ? 1f : advancedEffects ? 1.27f : 1.25f;", "focusScale")
           ad.write_text(a)
 
-          # ---- DockDecoration: a brighter frosted-glass dock with a clear rim ---------------------------------
+          # ---- DockDecoration: brighter frosted glass with a clear rim ----------------------------------------
           dd = pkg / "DockDecoration.java"
           d = dd.read_text()
           d = sub_once(d, "0x24FFFFFF, 0x0DFFFFFF,", "0x4DFFFFFF, 0x26FFFFFF,", "glass gradient")
           d = sub_once(d, "edge.setColor(lightGlass ? 0x38FFFFFF :", "edge.setColor(lightGlass ? 0x73FFFFFF :", "glass rim")
           dd.write_text(d)
-          print("macOS-style home screen patched")
+          print("launcher tweaks applied")
           PY
 
       - name: Build launcher APK
