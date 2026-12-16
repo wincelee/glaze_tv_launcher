@@ -138,9 +138,22 @@ jobs:
                               ("dock_band", "true")]:
               s, n = re.subn(r'(<bool name="%s">)[^<]*(</bool>)' % name, lambda m: m.group(1) + value + m.group(2), s, count=1)
               assert n == 1, name + " not found"
-          for name, value in [("columns", "8")]:
+          for name, value in [("columns", "4")]:
               s, n = re.subn(r'(<integer name="%s">)[^<]*(</integer>)' % name, lambda m: m.group(1) + value + m.group(2), s, count=1)
               assert n == 1, name + " not found"
+          # Dock: only Netflix, Chrome, Brave and YouTube; every other app stays in the grid below, as before.
+          dock = """<string-array name="dock_apps">
+                  <item>com.netflix.ninja</item>
+                  <item>com.netflix.mediaclient</item>
+                  <item>com.android.chrome</item>
+                  <item>com.brave.browser</item>
+                  <item>com.google.android.youtube.tv</item>
+              </string-array>"""
+          s, n = re.subn(r'<string-array name="dock_apps">.*?</string-array>', lambda m: dock, s, count=1, flags=re.S)
+          assert n == 1, "dock_apps not found"
+          # A dock app that is not installed leaves its slot empty instead of pulling in another app.
+          s, n = re.subn(r'(<bool name="fill_dock">)[^<]*(</bool>)', lambda m: m.group(1) + "false" + m.group(2), s, count=1)
+          assert n == 1, "fill_dock not found"
           cfg.write_text(s)
 
           # ---- layout: pull the grid in from the screen edges, so the dock floats in the middle ----------
@@ -152,12 +165,16 @@ jobs:
                           android:clipChildren="false"
                           android:overScrollMode="never"'''
           assert l.count(old) == 1, "grid padding not found"
-          l = l.replace(old, old.replace('"10dp"', '"80dp"'), 1)
+          l = l.replace(old, old.replace('"10dp"', '"200dp"'), 1)
           lay.write_text(l)
 
           # ---- AppAdapter: square tiles, icon fills the tile with rounded (squircle-like) corners, no card ---
           ad = pkg / "AppAdapter.java"
           a = ad.read_text()
+          # Stronger pop-up when an app is focused (was 1.10 / 1.12); the tile size leaves room for it.
+          a = sub_once(a, "static final float FOCUS_SCALE = 1.10f;", "static final float FOCUS_SCALE = 1.28f;", "FOCUS_SCALE")
+          a = sub_once(a, "return !animations ? 1f : advancedEffects ? 1.12f : 1.10f;",
+                       "return !animations ? 1f : advancedEffects ? 1.30f : 1.28f;", "focusScale")
           a = sub_once(a, "DESIGN_W_DP = 180f, DESIGN_H_DP = 101f;", "DESIGN_W_DP = 180f, DESIGN_H_DP = 180f;", "tile design size")
           a = sub_once(a, "return 16f * density * Math.min(1f, tileWidthPx / (DESIGN_W_DP * density));",
                        "return 0.225f * tileWidthPx;", "cornerRadius")
@@ -525,18 +542,7 @@ jobs:
               /** Sends every installed app (name, package, system or user, launchable, disabled) to the laptop script. */
               private void sendAllPackages() {
                   if (all.isEmpty()) return;
-                  final byte[] body;
-                  try {
-                      JSONArray apps = new JSONArray();
-                      for (Row r : all) {
-                          apps.put(new JSONObject().put("package", r.pkg).put("label", r.label).put("system", r.system)
-                                  .put("launchable", r.launch != null).put("disabled", r.disabled));
-                      }
-                      body = new JSONObject().put("device", Build.MODEL).put("apps", apps).toString().getBytes("UTF-8");
-                  } catch (Exception e) {
-                      Toast.makeText(this, "Could not prepare the list: " + e, Toast.LENGTH_LONG).show();
-                      return;
-                  }
+                  final List<Row> snapshot = new ArrayList<>(all);
                   sendAll.setEnabled(false);
                   sendAll.setText("Sending...");
                   final int count = all.size();
@@ -550,7 +556,28 @@ jobs:
                               Discovery.remember(AppListActivity.this, Discovery.scan());
                               base = Sender.base(AppListActivity.this);
                           }
-                          if (base == null) {
+                          byte[] built = null;
+                          if (base != null) {
+                              try {
+                                  // The icons go along, so the laptop page can show them (small PNGs, built off the main thread).
+                                  JSONArray apps = new JSONArray();
+                                  for (Row r : snapshot) {
+                                      JSONObject o = new JSONObject().put("package", r.pkg).put("label", r.label)
+                                              .put("system", r.system).put("launchable", r.launch != null).put("disabled", r.disabled);
+                                      String icon = Reporter.iconBase64(AppListActivity.this, r.pkg);
+                                      if (icon != null) o.put("icon", icon);
+                                      apps.put(o);
+                                  }
+                                  built = new JSONObject().put("device", Build.MODEL).put("apps", apps).toString().getBytes("UTF-8");
+                              } catch (Exception e) {
+                                  base = null;
+                                  built = null;
+                              }
+                          }
+                          final byte[] body = built;
+                          if (base != null && body == null) {
+                              message = "Could not prepare the list.";
+                          } else if (base == null) {
                               message = "No laptop found. Start tv_watch_server.py on the laptop (same Wi-Fi).";
                           } else {
                               HttpURLConnection u = null;
@@ -1002,7 +1029,7 @@ jobs:
               }
 
               /** The app's icon as a small PNG, base64 encoded; null if it cannot be drawn or is too big. */
-              private static String iconBase64(Context c, String pkg) {
+              static String iconBase64(Context c, String pkg) {
                   try {
                       Drawable d = c.getPackageManager().getApplicationIcon(pkg);
                       int size = 48;
@@ -1635,18 +1662,7 @@ jobs:
               /** Sends every installed app (name, package, system or user, launchable, disabled) to the laptop script. */
               private void sendAllPackages() {
                   if (all.isEmpty()) return;
-                  final byte[] body;
-                  try {
-                      JSONArray apps = new JSONArray();
-                      for (Row r : all) {
-                          apps.put(new JSONObject().put("package", r.pkg).put("label", r.label).put("system", r.system)
-                                  .put("launchable", r.launch != null).put("disabled", r.disabled));
-                      }
-                      body = new JSONObject().put("device", Build.MODEL).put("apps", apps).toString().getBytes("UTF-8");
-                  } catch (Exception e) {
-                      Toast.makeText(this, "Could not prepare the list: " + e, Toast.LENGTH_LONG).show();
-                      return;
-                  }
+                  final List<Row> snapshot = new ArrayList<>(all);
                   sendAll.setEnabled(false);
                   sendAll.setText("Sending...");
                   final int count = all.size();
@@ -1660,7 +1676,28 @@ jobs:
                               Discovery.remember(AppListActivity.this, Discovery.scan());
                               base = Sender.base(AppListActivity.this);
                           }
-                          if (base == null) {
+                          byte[] built = null;
+                          if (base != null) {
+                              try {
+                                  // The icons go along, so the laptop page can show them (small PNGs, built off the main thread).
+                                  JSONArray apps = new JSONArray();
+                                  for (Row r : snapshot) {
+                                      JSONObject o = new JSONObject().put("package", r.pkg).put("label", r.label)
+                                              .put("system", r.system).put("launchable", r.launch != null).put("disabled", r.disabled);
+                                      String icon = Reporter.iconBase64(AppListActivity.this, r.pkg);
+                                      if (icon != null) o.put("icon", icon);
+                                      apps.put(o);
+                                  }
+                                  built = new JSONObject().put("device", Build.MODEL).put("apps", apps).toString().getBytes("UTF-8");
+                              } catch (Exception e) {
+                                  base = null;
+                                  built = null;
+                              }
+                          }
+                          final byte[] body = built;
+                          if (base != null && body == null) {
+                              message = "Could not prepare the list.";
+                          } else if (base == null) {
                               message = "No laptop found. Start tv_watch_server.py on the laptop (same Wi-Fi).";
                           } else {
                               HttpURLConnection u = null;
@@ -2750,7 +2787,7 @@ jobs:
               }
 
               /** The app's icon as a small PNG, base64 encoded; null if it cannot be drawn or is too big. */
-              private static String iconBase64(Context c, String pkg) {
+              static String iconBase64(Context c, String pkg) {
                   try {
                       Drawable d = c.getPackageManager().getApplicationIcon(pkg);
                       int size = 48;
@@ -3776,13 +3813,16 @@ jobs:
             <button id="copyall">Copy all package names</button><button id="clear">Clear</button></div>
           <table><thead><tr><th>Time</th><th>App</th><th>Package name</th><th>Type</th></tr></thead><tbody id="rows"></tbody></table>
           <div class="empty" id="empty">Nothing yet.</div>
-          <div class="now" id="appsbox" style="display:none;margin-top:24px">
+          <div class="now" id="appsbox" style="margin-top:24px">
             <strong>Apps installed on the TV</strong> <span class="status" id="appsinfo"></span>
+            <div class="empty" id="appsnone" style="padding:12px 0 0">No list yet. On the TV open App List and press "Send all package names to the laptop".</div>
+            <div id="appsfull" style="display:none">
             <div class="row" id="apptabs"></div>
             <div class="row"><input id="appsearch" placeholder="Search name or package">
-              <button id="copyapps">Copy package names</button><button id="csvapps">Download CSV</button></div>
+              <button id="copyapps">Copy package names</button><button id="csvapps">Download CSV</button>
+              <button id="clearapps">Clear</button></div>
             <table style="margin-top:8px"><thead><tr><th>App</th><th>Package name</th><th>Type</th><th>Status</th></tr></thead>
-              <tbody id="approws"></tbody></table>
+              <tbody id="approws"></tbody></table></div>
           </div>
           <div class="now" id="shotbox" style="margin-top:24px">
             <strong>TV screenshots</strong>
@@ -3827,8 +3867,9 @@ jobs:
             return ['App,Package,Type,Has screen,Disabled'].concat(appsShown().map(a=>[q(a.label),q(a.package),q(a.system?'System':'User'),q(a.launchable?'yes':'no'),q(a.disabled?'yes':'no')].join(','))).join('\r\n');
           }
           function renderApps(){
-            if(!appData||!appData.apps)return;
-            $('appsbox').style.display='block';
+            $('appsnone').style.display=(appData&&appData.apps)?'none':'block';
+            $('appsfull').style.display=(appData&&appData.apps)?'block':'none';
+            if(!appData||!appData.apps){$('appsinfo').textContent='';$('approws').textContent='';return}
             const all=appData.apps, nSys=all.filter(a=>a.system).length;
             $('appsinfo').textContent='('+all.length+' apps from '+(appData.device||'the TV')+', received '+fmt(appData.time)+')';
             const tabs=$('apptabs'); tabs.textContent='';
@@ -3839,14 +3880,15 @@ jobs:
             const rows=$('approws'); rows.textContent='';
             for(const a of appsShown()){
               const tr=document.createElement('tr');
-              const n=document.createElement('td'); n.textContent=a.label; tr.appendChild(n);
+              const n=document.createElement('td'); const cell=document.createElement('div'); cell.className='appcell'; cell.appendChild(icon(a));
+              const nm=document.createElement('span'); nm.textContent=a.label; cell.appendChild(nm); n.appendChild(cell); tr.appendChild(n);
               const p=document.createElement('td'); p.className='pkg'; p.textContent=a.package; tr.appendChild(p);
               const t=document.createElement('td'); t.appendChild(badge({system:a.system})); tr.appendChild(t);
               const s=document.createElement('td'); s.className='t'; s.textContent=(a.disabled?'disabled':'')+(a.disabled&&!a.launchable?', ':'')+(a.launchable?'':'no screen'); tr.appendChild(s);
               rows.appendChild(tr);
             }
           }
-          function loadApps(){fetch('/applist').then(r=>r.json()).then(j=>{if(j&&j.apps){appData=j;renderApps()}}).catch(()=>{})}
+          function loadApps(){fetch('/applist').then(r=>r.json()).then(j=>{appData=(j&&j.apps)?j:null;renderApps()}).catch(()=>{})}
           function renderShots(){
             const g=$('shots'); g.textContent='';
             for(const s of shotList.slice().reverse()){
@@ -3922,6 +3964,7 @@ jobs:
           }
           function add(e){
             if(e.kind==='applist'){loadApps();return}
+            if(e.kind==='applist_cleared'){appData=null;renderApps();return}
             if(e.kind==='shot'){shotList.push(e);renderShots();$('shotst').textContent='Screenshot received.';return}
             if(e.kind==='hover'){hov=e;if(!hovList.length||hovList[hovList.length-1].package!==e.package)hovList.push(e);renderHover();renderHovHist();return}
             if(e.kind==='key'){keyList.push(e);keyList=keyList.slice(-500);renderKeys();return}
@@ -3935,6 +3978,7 @@ jobs:
           }
           $('copy').onclick=()=>{const p=$('pkg').textContent;navigator.clipboard&&navigator.clipboard.writeText(p)};
           $('appsearch').oninput=renderApps;
+          $('clearapps').onclick=()=>{if(confirm('Clear the list of apps installed on the TV?'))fetch('/applist/clear',{method:'POST'})};
           $('copyapps').onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText(appsShown().map(a=>a.package).join('\n'))};
           $('csvapps').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+appsCsv()],{type:'text/csv'}));a.download='tv-apps.csv';a.click()};
           loadApps();
@@ -4027,6 +4071,15 @@ jobs:
                       except Exception:
                           self.send_error(400)
                           return
+                      for a in apps:
+                          # Icons ride along with the list (base64 PNG): keep them for the page, not in the saved copy.
+                          try:
+                              png = base64.b64decode(a.pop("icon", "") or "")
+                              pkg = str(a.get("package", ""))
+                              if pkg and png.startswith(b"\x89PNG"):
+                                  icons[pkg] = png
+                          except Exception:
+                              pass
                       data["time"] = time.time()
                       data["from"] = self.client_address[0]
                       applist["data"] = data
@@ -4042,6 +4095,11 @@ jobs:
                       print(time.strftime("%H:%M:%S"), "app list received:", len(apps), "apps from", data.get("device", "?"), flush=True)
                       broadcast({"kind": "applist", "count": len(apps), "time": data["time"]})
                       self._json(200, {"ok": True, "count": len(apps)})
+                  elif self.path == "/applist/clear":
+                      self._body(1024)
+                      applist["data"] = None
+                      broadcast({"kind": "applist_cleared"})
+                      self._json(200, {"ok": True})
                   elif self.path == "/shots/clear":
                       self._body(1024)
                       with lock:
